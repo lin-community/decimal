@@ -1,0 +1,672 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.strings
+
+fun RaceWorker(seed: U64, iters: I64) -> Bool {
+	var rng = TestRng.New(seed)
+	let samples: Slice[String] = ["1.25", "-0.5", "12345.6789", "0.0001", "999999.99", "-42.0", "3.1415926535", "1000000.00"]
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let parsed = match Decimal.Parse(samples[(i + (seed % 8 as U64) as I64) % 8]) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let cents = 1 + rng.Mod(100000000 as U64) as I64
+		let scale = rng.Mod(5 as U64) as I32
+		let d = Decimal.FromMantissaScale(BigInt.FromI64(cents), scale)
+		let sum = match parsed.Add(d) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				parsed
+			}
+		}
+		let rounded = match sum.RoundWith(2, .HalfEven) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				sum
+			}
+		}
+		let product = match rounded.Mul(parsed) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				rounded
+			}
+		}
+		let cmp = product.CompareI64(rounded)
+		if cmp == 0 && product.IsZero() && !rounded.IsZero() {
+			ok = false
+		}
+		let q = match parsed.DivWith(Decimal.FromI64(7), DecimalContext.Default()) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let recomputed = match q.Mul(Decimal.FromI64(7)) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let rem = match parsed.Sub(recomputed) {
+			.Ok(v) => v
+			.Err(_) => {
+				ok = false
+				parsed
+			}
+		}
+		if rounded.scale != 2 as I32 {
+			ok = false
+		}
+		if rem.Abs().CompareI64(Decimal.One()) >= 0 {
+			ok = false
+		}
+		i += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentDecimalOpsRace(t: ^testing.Test) {
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (run the 8-coroutine race test before
+	// allocation-heavy sequential tests so reused heap addresses do not trip stale race shadow).
+	var tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let seed = 0xC0FFEE as U64 + w as U64
+		tasks.Push(spawn RaceWorker(seed, 250))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "8 concurrent workers completed without parse/arithmetic errors")
+}
+
+@Test
+fun TestFinancialVectors(t: ^testing.Test) {
+	let a = ParseDec(t, "0.1")
+	let b = ParseDec(t, "0.2")
+	let sum = UnwrapDecimal(t, a.Add(b), "0.1+0.2", Decimal.Zero())
+	let expected = ParseDec(t, "0.3")
+	t.Assert(sum.Equals(expected), "0.1 + 0.2 must equal 0.3")
+	t.Equal(sum.ToString(), "0.3")
+
+	// Scientific notation, explicit signs, and scale normalization of signed zeros.
+	t.Equal(ParseDec(t, "1.23e-4").ToString(), "0.000123")
+	t.Equal(ParseDec(t, "1.23E+4").ToString(), "12300")
+	t.Equal(ParseDec(t, "+0.000").ToString(), "0.000")
+	t.Equal(ParseDec(t, "-0.00").ToString(), "0.00")
+	t.Equal(ParseDec(t, ".5").ToString(), "0.5")
+	t.Equal(ParseDec(t, "5.").ToString(), "5")
+	t.Equal(ParseDec(t, "000123.4500").ToString(), "123.4500")
+
+	// Trailing zeros preserved by arithmetic.
+	let x = ParseDec(t, "1.20")
+	let y = ParseDec(t, "3.4")
+	let xs = UnwrapDecimal(t, x.Add(y), "1.20+3.4", Decimal.Zero())
+	t.Equal(xs.ToString(), "4.60")
+	t.Assert(xs.Equals(ParseDec(t, "4.6")), "numeric equality ignores trailing zero")
+	let ydiff = UnwrapDecimal(t, x.Sub(y), "1.20-3.4", Decimal.Zero())
+	t.Equal(ydiff.ToString(), "-2.20")
+
+	// Multiplication and exact remainder invariant.
+	let p = UnwrapDecimal(t, ParseDec(t, "1.25").Mul(ParseDec(t, "0.08")), "1.25*0.08", Decimal.Zero())
+	t.Equal(p.ToString(), "0.1000")
+	t.Equal(p.Normalize().ToString(), "0.1")
+	t.Equal(ParseDec(t, "100.00").Normalize().ToString(), "100")
+	t.Equal(ParseDec(t, "0.000").Normalize().ToString(), "0")
+
+	let big = ParseDec(t, "12345.6789")
+	let div = ParseDec(t, "1.2")
+	let dr = match big.DivRem(div) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("divrem: " + e.ToString())
+			DecimalDivRem{ q: Decimal.Zero(); r: Decimal.Zero() }
+		}
+	}
+	// a == q*b + r and |r| < |b|
+	var recon = UnwrapDecimal(t, dr.q.Mul(div), "q*b", Decimal.Zero())
+	recon = UnwrapDecimal(t, recon.Add(dr.r), "q*b+r", Decimal.Zero())
+	t.Assert(recon.Equals(big), "a == q*b + r")
+	t.Assert(dr.r.Abs().CompareI64(div.Abs()) < 0, "|r| < |b|")
+	t.Assert(UnwrapDecimal(t, big.Rem(div), "rem", Decimal.Zero()).Equals(dr.r), "Rem matches DivRem remainder")
+
+	// Abs, Neg, FromI64, One/Zero, FromMantissaScale.
+	t.Equal(Decimal.FromI64(-42).ToString(), "-42")
+	t.Equal(Decimal.FromI64(-42).Abs().ToString(), "42")
+	t.Equal(Decimal.FromI64(-42).Neg().ToString(), "42")
+	t.Equal(Decimal.Zero().IsZero(), true)
+	t.Equal(Decimal.One().ToString(), "1")
+	let fm = Decimal.FromMantissaScale(BigInt.FromI64(12345), 3 as I32)
+	t.Equal(fm.ToString(), "12.345")
+	t.Assert(PrivCmp(ParseDec(t, "-1.5"), ParseDec(t, "-1.2")) < 0, "-1.5 < -1.2")
+	t.Assert(PrivCmp(ParseDec(t, "0.10"), ParseDec(t, "0.1")) == 0, "0.10 == 0.1")
+	t.Equal(ParseDec(t, "3.14").ToF64() > 3.13 && ParseDec(t, "3.14").ToF64() < 3.15, true)
+	t.Equal(ParseDec(t, "-0.5").ToF64(), -0.5)
+}
+
+@Test
+fun TestRoundingModes(t: ^testing.Test) {
+	let modes: Slice[RoundingMode] = [.HalfEven, .HalfUp, .HalfDown, .Up, .Down, .Ceiling, .Floor]
+	// 2.5 / 3.5 / -2.5 / -3.5 rounded to scale 0 for every mode.
+	let expected: Slice[String] = ["2", "4", "-2", "-4", "3", "4", "-3", "-4", "2", "3", "-2", "-3", "3", "4", "-3", "-4", "2", "3", "-2", "-3", "3", "4", "-2", "-3", "2", "3", "-3", "-4"]
+	let vals: Slice[String] = ["2.5", "3.5", "-2.5", "-3.5"]
+	var mi: I64 = 0
+	for mi < 7 {
+		let mode = modes[mi]
+		var vi: I64 = 0
+		for vi < 4 {
+			let d = ParseDec(t, vals[vi])
+			let r = UnwrapDecimal(t, d.RoundWith(0, mode), "round " + vals[vi], Decimal.Zero())
+			t.Equal(r.ToString(), expected[mi * 4 + vi], "rounding " + vals[vi] + " mode " + mode.ToString())
+			vi += 1
+		}
+		let q = ParseDec(t, "1.2345")
+		let qr = UnwrapDecimal(t, q.QuantizeWith(2, mode), "quantize", Decimal.Zero())
+		t.Equal(qr.ToString().Len() > 0, true)
+		mi += 1
+	}
+
+	// Non-tie values 2.4 / 2.6 / -2.4 / -2.6 under HalfEven.
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "2.4").RoundWith(0, .HalfEven), "2.4", Decimal.Zero()).ToString(), "2")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "2.6").RoundWith(0, .HalfEven), "2.6", Decimal.Zero()).ToString(), "3")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "-2.4").RoundWith(0, .HalfEven), "-2.4", Decimal.Zero()).ToString(), "-2")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "-2.6").RoundWith(0, .HalfEven), "-2.6", Decimal.Zero()).ToString(), "-3")
+
+	// Scale-up path (exact zeros appended) and rounding carry 9.99 -> 10.
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1.2").Round(4), "scale up", Decimal.Zero()).ToString(), "1.2000")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "9.99").Quantize(1), "round carry", Decimal.Zero()).ToString(), "10.0")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1.2345").Round(2), "half-even down", Decimal.Zero()).ToString(), "1.23")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1.2355").Round(2), "half-even up", Decimal.Zero()).ToString(), "1.24")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1.245").Round(2), "half-even even", Decimal.Zero()).ToString(), "1.24")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "0.001").RoundWith(2, .Up), "0.001 up", Decimal.Zero()).ToString(), "0.01")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "-0.001").RoundWith(2, .Floor), "-0.001 floor", Decimal.Zero()).ToString(), "-0.01")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "0.009").RoundWith(2, .Ceiling), "0.009 ceil", Decimal.Zero()).ToString(), "0.01")
+	t.Equal(UnwrapString(t, ParseDec(t, "123.456").ToFixed(2), "tofixed"), "123.46")
+	t.Equal(UnwrapString(t, ParseDec(t, "123.456").ToFixed(5), "tofixed pad"), "123.45600")
+	t.Equal(UnwrapString(t, ParseDec(t, "1.2").ToFixed(0), "tofixed int"), "1")
+	t.Equal(UnwrapString(t, ParseDec(t, "1.000").ToFixed(0), "tofixed 1.000"), "1")
+	t.Equal(UnwrapString(t, ParseDec(t, "-1.235").ToFixed(2), "tofixed neg tie"), "-1.24")
+	t.Equal(UnwrapString(t, ParseDec(t, "-0.004").ToFixedWith(2, .Floor), "tofixed floor neg"), "-0.01")
+	ExpectStringErr(t, ParseDec(t, "1.2").ToFixed(-1), DecimalErrorKind.InvalidScale, "tofixed negative")
+}
+
+@Test
+fun TestDivisionAndContext(t: ^testing.Test) {
+	let one = Decimal.One()
+	let three = Decimal.FromI64(3)
+	let q = UnwrapDecimal(t, one.Div(three), "1/3", Decimal.Zero())
+	t.Equal(q.ToString(), "0.3333333333333333333333333333")
+	let two = Decimal.FromI64(2)
+	t.Equal(UnwrapDecimal(t, two.Div(three), "2/3", Decimal.Zero()).ToString(), "0.6666666666666666666666666667")
+	let seven = Decimal.FromI64(7)
+	t.Equal(UnwrapDecimal(t, one.Div(seven), "1/7", Decimal.Zero()).ToString(), "0.1428571428571428571428571429")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(10).Div(Decimal.FromI64(4)), "10/4", Decimal.Zero()).ToString(), "2.5")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "10.00").Div(Decimal.FromI64(4)), "10.00/4", Decimal.Zero()).ToString(), "2.50")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1.00").Div(ParseDec(t, "2.0")), "1.00/2.0", Decimal.Zero()).ToString(), "0.5")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1000.00").Div(Decimal.FromI64(4)), "1000.00/4", Decimal.Zero()).ToString(), "250.00")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(355).Div(Decimal.FromI64(113)), "355/113", Decimal.Zero()).ToString(), "3.141592920353982300884955752")
+	let bigQuot = UnwrapDecimal(t, ParseDec(t, "1e30").Div(Decimal.FromI64(4)), "1e30/4", Decimal.Zero())
+	t.Assert(bigQuot.Equals(ParseDec(t, "2.5e29")), "1e30/4 numeric equals 2.5e29")
+	t.Equal(bigQuot.scale, -28 as I32)
+
+	// Precision 2 rounding modes on 1/8 = 0.125.
+	let ctxHE = DecimalContext.New(2, .HalfEven)
+	let ctxHU = DecimalContext.New(2, .HalfUp)
+	let ctxHD = DecimalContext.New(2, .HalfDown)
+	let ctxUp = DecimalContext.New(2, .Up)
+	let ctxDown = DecimalContext.New(2, .Down)
+	let eight = Decimal.FromI64(8)
+	t.Equal(UnwrapDecimal(t, one.DivWith(eight, ctxHE), "1/8 HE", Decimal.Zero()).ToString(), "0.12")
+	t.Equal(UnwrapDecimal(t, one.DivWith(eight, ctxHU), "1/8 HU", Decimal.Zero()).ToString(), "0.13")
+	t.Equal(UnwrapDecimal(t, one.DivWith(eight, ctxHD), "1/8 HD", Decimal.Zero()).ToString(), "0.12")
+	t.Equal(UnwrapDecimal(t, one.DivWith(eight, ctxUp), "1/8 Up", Decimal.Zero()).ToString(), "0.13")
+	t.Equal(UnwrapDecimal(t, one.DivWith(eight, ctxDown), "1/8 Down", Decimal.Zero()).ToString(), "0.12")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(-1).DivWith(eight, ctxHE), "-1/8 HE", Decimal.Zero()).ToString(), "-0.12")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(-1).DivWith(eight, ctxHU), "-1/8 HU", Decimal.Zero()).ToString(), "-0.13")
+
+	// Division by zero variants.
+	ExpectDecErr(t, one.Div(Decimal.Zero()), DecimalErrorKind.DivisionByZero, "div by zero")
+	ExpectDecErr(t, one.Div(ParseDec(t, "0.000")), DecimalErrorKind.DivisionByZero, "div by 0.000")
+	ExpectDecErr(t, one.Rem(Decimal.Zero()), DecimalErrorKind.DivisionByZero, "rem by zero")
+	ExpectDecimalDivRemErr(t, one.DivRem(Decimal.Zero()), DecimalErrorKind.DivisionByZero, "divrem by zero")
+	ExpectBigIntErr(t, BigInt.One().Div(BigInt.Zero()), DecimalErrorKind.DivisionByZero, "bigint div by zero")
+	ExpectBigIntDivRemErr(t, BigInt.One().DivRem(BigInt.Zero()), DecimalErrorKind.DivisionByZero, "bigint divrem by zero")
+
+	// Context validation.
+	ExpectDecErr(t, one.DivWith(three, DecimalContext.New(0, .HalfEven)), DecimalErrorKind.InvalidScale, "precision 0")
+	t.Equal(DecimalContext.Default().precision, 28)
+	t.Equal(DecimalContext.Default().rounding, RoundingMode.HalfEven)
+	t.Equal(DecimalContext.Default().limits.maxDigits, 10000)
+	t.Equal(DecimalContext.Default().limits.maxScale, 10000)
+	t.Equal(DecimalContext.Default().limits.maxExponent, 100000)
+	t.Equal(DecimalContext.Default().limits.maxPowExp, 10000)
+}
+
+@Test
+fun TestSqrtVectors(t: ^testing.Test) {
+	let ctx50 = DecimalContext.New(50, .HalfEven)
+	let r2 = UnwrapDecimal(t, Decimal.FromI64(2).SqrtWith(ctx50), "sqrt2", Decimal.Zero())
+	t.Equal(r2.ToString(), "1.4142135623730950488016887242096980785696718753769")
+	let r3 = UnwrapDecimal(t, Decimal.FromI64(3).SqrtWith(ctx50), "sqrt3", Decimal.Zero())
+	t.Equal(r3.ToString(), "1.7320508075688772935274463415058723669428052538104")
+	let r10 = UnwrapDecimal(t, Decimal.FromI64(10).SqrtWith(ctx50), "sqrt10", Decimal.Zero())
+	t.Equal(r10.ToString(), "3.1622776601683793319988935444327185337195551393252")
+	let r4 = UnwrapDecimal(t, Decimal.FromI64(4).SqrtWith(ctx50), "sqrt4", Decimal.Zero())
+	t.Assert(r4.Equals(Decimal.FromI64(2)), "sqrt(4) == 2")
+	t.Equal(r4.ToString(), "2")
+	let r004 = UnwrapDecimal(t, ParseDec(t, "0.0004").SqrtWith(ctx50), "sqrt 0.0004", Decimal.Zero())
+	t.Assert(r004.Equals(ParseDec(t, "0.02")), "sqrt(0.0004) == 0.02")
+	t.Equal(r004.ToString(), "0.02")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "1e10").SqrtWith(ctx50), "sqrt 1e10", Decimal.Zero()).ToString(), "100000")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "100").SqrtWith(DecimalContext.New(2, .HalfEven)), "sqrt 100 p2", Decimal.Zero()).ToString(), "10")
+	let ctx2up = DecimalContext.New(2, .Up)
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(2).SqrtWith(ctx2up), "sqrt2 p2 up", Decimal.Zero()).ToString(), "1.5")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(2).SqrtWith(DecimalContext.New(2, .HalfEven)), "sqrt2 p2 he", Decimal.Zero()).ToString(), "1.4")
+	let rbig = UnwrapDecimal(t, ParseDec(t, "123456789.987654321").SqrtWith(DecimalContext.New(40, .HalfEven)), "sqrt big", Decimal.Zero())
+	t.Equal(rbig.ToString(), "11111.11110499999999887499999938124999960")
+	let rd = UnwrapDecimal(t, Decimal.FromI64(2).Sqrt(), "sqrt default", Decimal.Zero())
+	t.Equal(rd.ToString(), "1.414213562373095048801688724")
+	t.Equal(UnwrapDecimal(t, Decimal.Zero().Sqrt(), "sqrt 0", Decimal.Zero()).ToString(), "0")
+	ExpectDecErr(t, Decimal.FromI64(-1).Sqrt(), DecimalErrorKind.InvalidSyntax, "sqrt negative")
+}
+
+@Test
+fun TestPowAndNormalize(t: ^testing.Test) {
+	let two = Decimal.FromI64(2)
+	t.Equal(UnwrapDecimal(t, two.Pow(10), "2^10", Decimal.Zero()).ToString(), "1024")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(-2).Pow(3), "(-2)^3", Decimal.Zero()).ToString(), "-8")
+	t.Equal(UnwrapDecimal(t, Decimal.FromI64(-2).Pow(4), "(-2)^4", Decimal.Zero()).ToString(), "16")
+	t.Equal(UnwrapDecimal(t, two.Pow(0), "2^0", Decimal.Zero()).ToString(), "1")
+	t.Equal(UnwrapDecimal(t, two.Pow(-2), "2^-2", Decimal.Zero()).ToString(), "0.25")
+	t.Equal(UnwrapDecimal(t, Decimal.One().Pow(0), "1^0", Decimal.Zero()).ToString(), "1")
+	t.Equal(UnwrapDecimal(t, Decimal.Zero().Pow(0), "0^0", Decimal.Zero()).ToString(), "1")
+	ExpectDecErr(t, Decimal.Zero().Pow(-1), DecimalErrorKind.DivisionByZero, "0^-1")
+	ExpectDecErr(t, two.Pow(1000000), DecimalErrorKind.LimitExceeded, "2^1000000 limit")
+	ExpectDecErr(t, Decimal.FromI64(10).Pow(9999999), DecimalErrorKind.LimitExceeded, "10^9999999 limit")
+	ExpectBigIntErr(t, BigInt.FromI64(10).Pow(9999999), DecimalErrorKind.LimitExceeded, "bigint 10^9999999 limit")
+	let ctx = DecimalContext.Default()
+	ExpectDecErr(t, two.PowWith(10001, ctx), DecimalErrorKind.LimitExceeded, "pow maxPowExp + 1")
+	t.Equal(UnwrapDecimal(t, two.PowWith(14, ctx), "2^14", Decimal.Zero()).ToString(), "16384")
+	// Power scale and exact fractional base.
+	let q = ParseDec(t, "1.5")
+	t.Equal(UnwrapDecimal(t, q.Pow(3), "1.5^3", Decimal.Zero()).ToString(), "3.375")
+	t.Equal(UnwrapDecimal(t, ParseDec(t, "0.00").Pow(2), "0.00^2", Decimal.Zero()).ToString(), "0.0000")
+
+	let n1 = ParseDec(t, "1.2300").Normalize()
+	t.Equal(n1.ToString(), "1.23")
+	t.Equal(ParseDec(t, "1.000").Normalize().ToString(), "1")
+	t.Equal(ParseDec(t, "-0.000").Normalize().ToString(), "0")
+	t.Equal(ParseDec(t, "1e4").Normalize().ToString(), "10000")
+}
+
+@Test
+fun TestToI64CheckedBoundaries(t: ^testing.Test) {
+	let vmax = ParseDec(t, "9223372036854775807")
+	t.Equal(UnwrapDecI64(t, vmax.ToI64Checked(), "i64 max"), 9223372036854775807)
+	let vmin = ParseDec(t, "-9223372036854775808")
+	t.Equal(UnwrapDecI64(t, vmin.ToI64Checked(), "i64 min"), -9223372036854775807 - 1)
+	ExpectDecI64Err(t, ParseDec(t, "9223372036854775808").ToI64Checked(), DecimalErrorKind.Overflow, "i64 max+1")
+	ExpectDecI64Err(t, ParseDec(t, "-9223372036854775809").ToI64Checked(), DecimalErrorKind.Overflow, "i64 min-1")
+	ExpectDecI64Err(t, ParseDec(t, "1.5").ToI64Checked(), DecimalErrorKind.Overflow, "fractional 1.5")
+	ExpectDecI64Err(t, ParseDec(t, "0.5").ToI64Checked(), DecimalErrorKind.Overflow, "fractional 0.5")
+	ExpectDecI64Err(t, ParseDec(t, "1e100").ToI64Checked(), DecimalErrorKind.Overflow, "1e100")
+	ExpectDecI64Err(t, ParseDec(t, "1" + "0".Repeat(1000)).ToI64Checked(), DecimalErrorKind.Overflow, "1000-digit overflow")
+	t.Equal(UnwrapDecI64(t, ParseDec(t, "1.0").ToI64Checked(), "1.0"), 1)
+	t.Equal(UnwrapDecI64(t, ParseDec(t, "-0.00").ToI64Checked(), "-0.00"), 0)
+	t.Equal(UnwrapDecI64(t, ParseDec(t, "0.000").ToI64Checked(), "0.000"), 0)
+	t.Equal(UnwrapDecI64(t, Decimal.FromI64(-42).ToI64Checked(), "-42"), -42)
+	t.Equal(UnwrapBigIntI64(t, BigInt.FromI64(-9223372036854775807 - 1).ToI64Checked(), "bigint min"), -9223372036854775807 - 1)
+	ExpectDecI64Err(t, ParseInt(t, "9223372036854775808").ToI64Checked(), DecimalErrorKind.Overflow, "bigint max+1")
+}
+
+@Test
+fun TestBigIntCore(t: ^testing.Test) {
+	t.Equal(BigInt.Zero().ToString(), "0")
+	t.Equal(BigInt.One().ToString(), "1")
+	t.Equal(BigInt.FromI64(-9223372036854775807 - 1).ToString(), "-9223372036854775808")
+	t.Equal(BigInt.FromU64(0xFFFFFFFFFFFFFFFF as U64).ToString(), "18446744073709551615")
+	let huge = UnwrapBigInt(t, BigInt.Parse("-1234567890123456789012345678901234567890"), "parse huge")
+	t.Equal(huge.ToString(), "-1234567890123456789012345678901234567890")
+	match BigInt.Parse("+00000000000000000000000123") {
+		.Ok(back) => t.Equal(back.ToString(), "123")
+		.Err(e) => t.Error("parse leading zeros failed: " + e.ToString())
+	}
+	ExpectBigIntErr(t, BigInt.Parse(""), DecimalErrorKind.InvalidSyntax, "bigint empty")
+	ExpectBigIntErr(t, BigInt.Parse("12a"), DecimalErrorKind.InvalidSyntax, "bigint bad digit")
+	ExpectBigIntErr(t, BigInt.Parse(" 12"), DecimalErrorKind.InvalidSyntax, "bigint space")
+	ExpectBigIntErr(t, BigInt.Parse("-"), DecimalErrorKind.InvalidSyntax, "bigint sign only")
+
+	let a = ParseInt(t, "999999999999999999")
+	let b = ParseInt(t, "1")
+	t.Equal(a.Add(b).ToString(), "1000000000000000000")
+	t.Equal(a.Mul(a).ToString(), "999999999999999998000000000000000001")
+	t.Equal(a.Sub(b).ToString(), "999999999999999998")
+	t.Equal(BigInt.FromI64(-5).Mul(BigInt.FromI64(3)).ToString(), "-15")
+	t.Equal(BigInt.FromI64(-5).Gcd(BigInt.FromI64(15)).ToString(), "5")
+	t.Equal(BigInt.FromI64(0).Gcd(BigInt.FromI64(-7)).ToString(), "7")
+
+	// Division invariants over signed values.
+	let vals: Slice[String] = ["0", "1", "-1", "7", "-7", "999999999", "1000000000", "-12345678901234567890", "98765432109876543210"]
+	var i: I64 = 0
+	for i < vals.Len() {
+		let x = ParseInt(t, vals[i])
+		var j: I64 = 0
+		for j < vals.Len() {
+			let y = ParseInt(t, vals[j])
+			if !y.IsZero() {
+				let qr = match x.DivRem(y) {
+					.Ok(v) => v
+					.Err(e) => {
+						t.Fail("divrem: " + e.ToString())
+						BigIntDivRem{ q: BigInt.Zero(); r: BigInt.Zero() }
+					}
+				}
+				t.Assert(qr.q.Mul(y).Add(qr.r).Equals(x), "q*y+r == x")
+				t.Assert(qr.r.Abs().CompareI64(y.Abs()) < 0, "|r| < |y|")
+			}
+			j += 1
+		}
+		i += 1
+	}
+
+	// Pow edge cases and limits.
+	t.Equal(UnwrapBigInt(t, BigInt.FromI64(2).Pow(100), "2^100").ToString(), "1267650600228229401496703205376")
+	t.Equal(UnwrapBigInt(t, BigInt.FromI64(-3).Pow(5), "(-3)^5").ToString(), "-243")
+	ExpectBigIntErr(t, BigInt.FromI64(2).Pow(1000000), DecimalErrorKind.LimitExceeded, "bigint 2^1e6")
+	ExpectBigIntErr(t, BigInt.FromI64(2).Pow(-1), DecimalErrorKind.InvalidSyntax, "bigint negative pow")
+	let lim = DecimalLimits{
+		maxDigits: 100
+		maxScale: 100
+		maxExponent: 100
+		maxPowExp: 10
+	}
+	t.Equal(UnwrapBigInt(t, BigInt.FromI64(2).PowWith(10, lim), "2^10 lim").ToString(), "1024")
+	ExpectBigIntErr(t, BigInt.FromI64(2).PowWith(11, lim), DecimalErrorKind.LimitExceeded, "2^11 lim")
+}
+
+@Test
+fun TestAdversarialLimitsAndSyntax(t: ^testing.Test) {
+	// Huge exponents are rejected before allocation.
+	ExpectDecErr(t, Decimal.Parse("1e999999999"), DecimalErrorKind.LimitExceeded, "1e999999999")
+	ExpectDecErr(t, Decimal.Parse("1e-999999999"), DecimalErrorKind.LimitExceeded, "1e-999999999")
+	ExpectDecErr(t, Decimal.Parse("1e100001"), DecimalErrorKind.LimitExceeded, "1e100001")
+	ExpectDecErr(t, Decimal.Parse("1e10001"), DecimalErrorKind.LimitExceeded, "1e10001 scale")
+	ExpectDecErr(t, Decimal.Parse("1e-10001"), DecimalErrorKind.LimitExceeded, "1e-10001 scale")
+	ExpectDecErr(t, Decimal.Parse("1" + "0".Repeat(10000)), DecimalErrorKind.LimitExceeded, "10001 digits")
+	ExpectDecErr(t, Decimal.Parse("0." + "0".Repeat(10001)), DecimalErrorKind.LimitExceeded, "scale 10001")
+	let maxDigits = ParseDec(t, "1" + "0".Repeat(9999))
+	t.Equal(maxDigits.ToString().Len(), 10000)
+	let maxScale = ParseDec(t, "0." + "0".Repeat(9999) + "1")
+	t.Equal(maxScale.ToString().Len(), 10002)
+
+	// Exact threshold checks with custom limits.
+	let lim = DecimalLimits{
+		maxDigits: 3
+		maxScale: 2
+		maxExponent: 5
+		maxPowExp: 4
+	}
+	let okD = UnwrapDecimal(t, Decimal.ParseWith("999", lim), "lim digits ok", Decimal.Zero())
+	t.Equal(okD.ToString(), "999")
+	ExpectDecErr(t, Decimal.ParseWith("1000", lim), DecimalErrorKind.LimitExceeded, "lim digits+1")
+	let expLim = DecimalLimits{
+		maxDigits: 10
+		maxScale: 10
+		maxExponent: 5
+		maxPowExp: 5
+	}
+	let okE = UnwrapDecimal(t, Decimal.ParseWith("1e5", expLim), "lim exp ok", Decimal.Zero())
+	t.Equal(okE.ToString(), "100000")
+	ExpectDecErr(t, Decimal.ParseWith("1e6", expLim), DecimalErrorKind.LimitExceeded, "lim exp+1")
+	let scaleLim = DecimalLimits{
+		maxDigits: 10
+		maxScale: 2
+		maxExponent: 5
+		maxPowExp: 5
+	}
+	ExpectDecErr(t, Decimal.ParseWith("0.001", scaleLim), DecimalErrorKind.LimitExceeded, "lim scale+1")
+	let okS = UnwrapDecimal(t, Decimal.ParseWith("0.01", scaleLim), "lim scale ok", Decimal.Zero())
+	t.Equal(okS.ToString(), "0.01")
+	let okP = UnwrapDecimal(t, Decimal.FromI64(2).PowWith(4, DecimalContext.WithLimits(3, .HalfEven, lim)), "pow lim ok", Decimal.Zero())
+	t.Equal(okP.ToString(), "16")
+	ExpectDecErr(t, Decimal.FromI64(2).PowWith(5, DecimalContext.WithLimits(3, .HalfEven, lim)), DecimalErrorKind.LimitExceeded, "pow lim+1")
+
+	// Invalid syntax matrix: whitespace, signs, separators, non-ASCII digits.
+	let bad: Slice[String] = ["", " ", " 1", "1 ", "\t1", "1\n", "+", "-", ".", ".e1", "e5", "1e", "1e+", "1e-", "1.2.3", "--1", "+-1", "1,000", "1_000", "NaN", "nan", "Inf", "Infinity", "0x10", "1e 2", "1e2.3", "1..2", "１２３", "1٢3", "1.2a", "1.2\n", "  0.1"]
+	var i: I64 = 0
+	for i < bad.Len() {
+		ExpectDecErr(t, Decimal.Parse(bad[i]), DecimalErrorKind.InvalidSyntax, "bad syntax " + bad[i])
+		i += 1
+	}
+	let good: Slice[String] = ["0", "+0", "-0", "0.0", "+0.000", "-0.00", "1", "-1", "+1.50", "001.020", "1e0", "1E+0", "-1.5e-3"]
+	i = 0
+	for i < good.Len() {
+		let d = ParseDec(t, good[i])
+		t.Assert(d.ToString().Len() > 0, "good parse " + good[i])
+		i += 1
+	}
+	t.Equal(ParseDec(t, "-1.5e-3").ToString(), "-0.0015")
+
+	// Invalid scale / arithmetic budget.
+	ExpectDecErr(t, ParseDec(t, "1").Round(10001), DecimalErrorKind.InvalidScale, "round scale too large")
+	ExpectDecErr(t, ParseDec(t, "1").Quantize(-10001), DecimalErrorKind.InvalidScale, "quantize scale too small")
+	ExpectStringErr(t, ParseDec(t, "1").ToFixed(-1), DecimalErrorKind.InvalidScale, "tofixed negative")
+	ExpectStringErr(t, ParseDec(t, "1").ToFixed(10001), DecimalErrorKind.InvalidScale, "tofixed too large")
+	let bigA = ParseDec(t, "9".Repeat(6000))
+	let bigB = ParseDec(t, "9".Repeat(6000))
+	ExpectDecErr(t, bigA.Mul(bigB), DecimalErrorKind.LimitExceeded, "mul exceeds maxDigits")
+}
+
+@Test
+fun TestDiffFastPathVsMultiLimb(t: ^testing.Test) {
+	var rng = TestRng.New(0xDEC1A15EED as U64)
+	var i: I64 = 0
+	for i < 500 {
+		let cat = i % 3
+		let signA: I64 = if rng.Mod(2) == 0 { 1 } else { -1 }
+		let signB: I64 = if rng.Mod(2) == 0 { 1 } else { -1 }
+		let scaleA = rng.Mod(25) as I64 - 8
+		let scaleB = rng.Mod(25) as I64 - 8
+		let ca = RandomBigInt(var rng, cat as I64, signA)
+		let cb = RandomBigInt(var rng, cat as I64, signB)
+		let a = Decimal.FromMantissaScale(ca, scaleA as I32)
+		let b = Decimal.FromMantissaScale(cb, scaleB as I32)
+
+		let addFast = UnwrapDecimal(t, a.Add(b), "diff add fast", Decimal.Zero())
+		let addSlow = UnwrapDecimal(t, a.AddGeneric(b), "diff add generic", Decimal.Zero())
+		t.Equal(addFast.ToString(), addSlow.ToString(), "Add mismatch at case " + i.ToString())
+		t.Equal(addFast.scale, addSlow.scale, "Add scale mismatch at case " + i.ToString())
+
+		let subFast = UnwrapDecimal(t, a.Sub(b), "diff sub fast", Decimal.Zero())
+		let subSlow = UnwrapDecimal(t, a.SubGeneric(b), "diff sub generic", Decimal.Zero())
+		t.Equal(subFast.ToString(), subSlow.ToString(), "Sub mismatch at case " + i.ToString())
+
+		let mulFast = UnwrapDecimal(t, a.Mul(b), "diff mul fast", Decimal.Zero())
+		let mulSlow = UnwrapDecimal(t, a.MulGeneric(b), "diff mul generic", Decimal.Zero())
+		t.Equal(mulFast.ToString(), mulSlow.ToString(), "Mul mismatch at case " + i.ToString())
+
+		t.Equal(a.CompareI64(b), PrivCmpGeneric(a, b), "Cmp mismatch at case " + i.ToString())
+		t.Equal(a.Cmp(b), a.CmpGeneric(b), "Cmp Ordering mismatch at case " + i.ToString())
+		let rt = ParseDec(t, a.ToString())
+		t.Equal(rt.ToString(), a.ToString(), "ToString/Parse round-trip at case " + i.ToString())
+		i += 1
+	}
+}
+
+@Test
+fun TestBigIntDivisionRandom(t: ^testing.Test) {
+	var rng = TestRng.New(0xB16D1F00D as U64)
+	var i: I64 = 0
+	for i < 300 {
+		let lenA = 1 + rng.Mod(75) as I64
+		let lenB = 1 + rng.Mod(40) as I64
+		let signA = if rng.Mod(2) == 0 { 1 } else { -1 }
+		let signB = if rng.Mod(2) == 0 { 1 } else { -1 }
+		let sa = MakeDigitString(var rng, lenA, 0 as U64)
+		let sb = MakeDigitString(var rng, lenB, 1 as U64)
+		let a = if signA > 0 { ParseInt(t, sa) } else { ParseInt(t, sa).Neg() }
+		let b = if signB > 0 { ParseInt(t, sb) } else { ParseInt(t, sb).Neg() }
+		let qr = match a.DivRem(b) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("bigint divrem random: " + e.ToString())
+				BigIntDivRem{ q: BigInt.Zero(); r: BigInt.Zero() }
+			}
+		}
+		t.Assert(qr.q.Mul(b).Add(qr.r).Equals(a), "bigint random q*b+r == a case " + i.ToString())
+		t.Assert(qr.r.Abs().CompareI64(b.Abs()) < 0, "bigint random |r| < |b| case " + i.ToString())
+		t.Assert(qr.r.IsZero() || qr.r.sign == a.sign, "bigint random remainder sign case " + i.ToString())
+		i += 1
+	}
+}
+
+@Test
+fun TestStressBigInt2000DigitsMulDiv(t: ^testing.Test) {
+	var rng = TestRng.New(0x2000D16175 as U64)
+	let sa = MakeDigitString(var rng, 2000, 1 as U64)
+	let sb = MakeDigitString(var rng, 2000, 1 as U64)
+	let a = ParseInt(t, sa)
+	let b = ParseInt(t, sb)
+	let prod = a.Mul(b)
+	t.Assert(prod.DigitCount() >= 3999 && prod.DigitCount() <= 4000, "2000x2000 digit product width")
+	let back = match prod.DivRem(b) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("2000-digit divide: " + e.ToString())
+			BigIntDivRem{ q: BigInt.Zero(); r: BigInt.Zero() }
+		}
+	}
+	t.Assert(back.q.Equals(a), "2000-digit square divide recovers factor")
+	t.Assert(back.r.IsZero(), "2000-digit exact product divide has zero remainder")
+
+	// Non-exact 2000-digit / 1500-digit divide verifies q*b + r == a and |r| < |b|.
+	let sc = MakeDigitString(var rng, 1500, 1 as U64)
+	let c = ParseInt(t, sc)
+	let qr = match a.DivRem(c) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("2000/1500 divide: " + e.ToString())
+			BigIntDivRem{ q: BigInt.Zero(); r: BigInt.Zero() }
+		}
+	}
+	t.Assert(qr.q.Mul(c).Add(qr.r).Equals(a), "2000/1500-digit q*b+r == a")
+	t.Assert(qr.r.Abs().CompareI64(c.Abs()) < 0, "2000/1500-digit |r| < |b|")
+
+	// Decimal BigInt round-trip on 2000-digit coefficient.
+	let d = Decimal.FromMantissaScale(a, 2 as I32)
+	let ds = d.ToString()
+	let dp = ParseDec(t, ds)
+	t.Assert(dp.Equals(d), "2000-digit decimal round-trip ToString/Parse")
+}
+
+@Test
+fun TestStressLedger100kConservation(t: ^testing.Test) {
+	const ACCOUNT_COUNT: I64 = 64
+	let accounts = List[Decimal].WithCapacity(ACCOUNT_COUNT)
+	let opening = ParseDec(t, "100000000.00")
+	var k: I64 = 0
+	for k < ACCOUNT_COUNT {
+		accounts.Push(opening)
+		k += 1
+	}
+	var initialTotal = Decimal.Zero()
+	for acc in accounts {
+		initialTotal = UnwrapDecimal(t, initialTotal.Add(acc), "opening total", Decimal.Zero())
+	}
+	t.Assert(initialTotal.Equals(ParseDec(t, "6400000000.00")), "opening total equals 64 * 100000000.00")
+	let taxRate = ParseDec(t, "0.0825")
+	var rng = TestRng.New(0x1ED6E4 as U64)
+	var ok = true
+	var transfers: I64 = 0
+	var i: I64 = 0
+	for i < 100000 {
+		var from = 1 + rng.Mod(63 as U64) as I64
+		var to = 1 + rng.Mod(63 as U64) as I64
+		if to == from {
+			to = 1 + to % 63
+		}
+		let cents = 1 + rng.Mod(100000 as U64) as I64
+		let amount = Decimal.FromMantissaScale(BigInt.FromI64(cents), 2 as I32)
+		let rawFee = match amount.Mul(taxRate) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger mul: " + e.ToString())
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let fee = match rawFee.Round(2) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger fee round: " + e.ToString())
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let net = match amount.Sub(fee) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger net: " + e.ToString())
+				ok = false
+				Decimal.Zero()
+			}
+		}
+		let fromBal = accounts[from]
+		let newFrom = match fromBal.Sub(amount) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger debit: " + e.ToString())
+				ok = false
+				fromBal
+			}
+		}
+		let toBal = accounts[to]
+		let newTo = match toBal.Add(net) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger credit: " + e.ToString())
+				ok = false
+				toBal
+			}
+		}
+		let feeBal = accounts[0]
+		let newFee = match feeBal.Add(fee) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ledger fee credit: " + e.ToString())
+				ok = false
+				feeBal
+			}
+		}
+		accounts.Set(from, newFrom)
+		accounts.Set(to, newTo)
+		accounts.Set(0, newFee)
+		transfers += 1
+		if !ok { break }
+		i += 1
+	}
+	t.Assert(ok, "100k ledger operations completed without error")
+	t.Equal(transfers, 100000)
+	var finalTotal = Decimal.Zero()
+	for acc in accounts {
+		finalTotal = UnwrapDecimal(t, finalTotal.Add(acc), "final total", Decimal.Zero())
+	}
+	t.Assert(finalTotal.Equals(initialTotal), "100k ledger total balances conserved exactly")
+	t.Assert(accounts[0].CompareI64(opening) > 0, "fee account received fees")
+}

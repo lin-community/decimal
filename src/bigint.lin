@@ -1,0 +1,442 @@
+//! Arbitrary-precision signed integers backed by little-endian Base-10^9 `U32` limbs.
+
+import std.strings
+
+/// Arbitrary-precision signed integer.
+///
+/// Invariants: `sign` is `-1`, `0`, or `1`; `limbs` is little-endian Base-10^9, has no
+/// high-order zero limbs, and is empty exactly when `sign == 0`.
+pub struct BigInt {
+	pub sign: I8
+	pub limbs: List[U32]
+}
+
+/// Quotient and remainder pair returned by `BigInt.DivRem`.
+pub struct BigIntDivRem {
+	pub q: BigInt
+	pub r: BigInt
+}
+
+/// Quotient and small remainder pair returned by `BigInt.DivRemSmall`.
+pub struct BigIntSmallDivRem {
+	pub q: BigInt
+	pub r: U32
+}
+
+fun NormalizeBigInt(sign: I8, limbs: List[U32]) -> BigInt {
+	var l = limbs
+	LimbTrim(var l)
+	if l.Len() == 0 { return BigInt{ sign: 0 as I8; limbs: l } }
+	BigInt{ sign: sign; limbs: l }
+}
+
+def BigInt {
+	/// Returns zero.
+	pub fun Zero() -> BigInt {
+		BigInt{ sign: 0 as I8; limbs: List[U32].New() }
+	}
+
+	/// Returns one.
+	pub fun One() -> BigInt {
+		let limbs: List[U32] = [1 as U32]
+		BigInt{ sign: 1 as I8; limbs: limbs }
+	}
+
+	/// Builds a `BigInt` from an unsigned 64-bit integer.
+	pub fun FromU64(v: U64) -> BigInt {
+		if v == 0 as U64 { return BigInt.Zero() }
+		let limbs = List[U32].WithCapacity(3)
+		var x = v
+		for x > 0 as U64 {
+			limbs.Push((x % LIMB_BASE) as U32)
+			x = x / LIMB_BASE
+		}
+		BigInt{ sign: 1 as I8; limbs: limbs }
+	}
+
+	/// Builds a `BigInt` from a signed 64-bit integer (including `I64.MIN`).
+	pub fun FromI64(v: I64) -> BigInt {
+		if v == 0 { return BigInt.Zero() }
+		if v > 0 { return BigInt.FromU64(v as U64) }
+		let mag = 0 as U64 - v as U64
+		let b = BigInt.FromU64(mag)
+		BigInt{ sign: -1 as I8; limbs: b.limbs }
+	}
+
+	/// Builds a normalized `BigInt` from a `U64` magnitude and a sign in `{-1, 0, 1}`.
+	pub fun FromMagSign(mag: U64, sign: I64) -> BigInt {
+		if mag == 0 as U64 || sign == 0 { return BigInt.Zero() }
+		let b = BigInt.FromU64(mag)
+		if sign < 0 { return BigInt{ sign: -1 as I8; limbs: b.limbs } }
+		b
+	}
+
+	/// Returns `true` when this value is zero.
+	pub fun IsZero(self) -> Bool {
+		self.sign == 0 as I8
+	}
+
+	/// Returns the absolute value.
+	pub fun Abs(self) -> BigInt {
+		if self.sign >= 0 as I8 { return BigInt{ sign: self.sign; limbs: self.limbs } }
+		BigInt{ sign: 1 as I8; limbs: self.limbs }
+	}
+
+	/// Returns the arithmetic negation.
+	pub fun Neg(self) -> BigInt {
+		if self.sign == 0 as I8 { return BigInt.Zero() }
+		BigInt{ sign: -self.sign; limbs: self.limbs }
+	}
+
+	/// Returns the number of decimal digits in the magnitude (`0` for zero).
+	pub fun DigitCount(self) -> I64 {
+		LimbDigitCount(self.limbs)
+	}
+
+	/// Compares two big integers, returning `-1`, `0`, or `1`.
+	pub fun CompareI64(self, other: BigInt) -> I64 {
+		let sa = self.sign as I64
+		let sb = other.sign as I64
+		if sa != sb {
+			if sa < sb { return -1 }
+			return 1
+		}
+		if sa == 0 { return 0 }
+		let c = LimbCmp(self.limbs, other.limbs)
+		if sa > 0 { return c }
+		-c
+	}
+
+	/// Compares two big integers using `core.Ordering`.
+	pub fun Cmp(self, other: BigInt) -> Ordering {
+		let c = self.CompareI64(other)
+		if c < 0 { return .Less }
+		if c > 0 { return .Greater }
+		.Equal
+	}
+
+	/// Returns `true` when `self == other`.
+	pub fun Equals(self, other: BigInt) -> Bool {
+		self.CompareI64(other) == 0
+	}
+
+	/// Adds two big integers.
+	pub fun Add(self, other: BigInt) -> BigInt {
+		let sa = self.sign as I64
+		let sb = other.sign as I64
+		if sa == 0 { return other }
+		if sb == 0 { return self }
+		let al = self.limbs.Len()
+		let bl = other.limbs.Len()
+		let maxLen = if al > bl { al } else { bl }
+		if sa == sb {
+			let out = LimbAllocZeros(maxLen + 1)
+			LimbAddInto(self.limbs, other.limbs, out)
+			return NormalizeBigInt(sa as I8, out)
+		}
+		let c = LimbCmp(self.limbs, other.limbs)
+		if c == 0 { return BigInt.Zero() }
+		if c > 0 {
+			let out = LimbAllocZeros(al)
+			LimbSubInto(self.limbs, other.limbs, out)
+			return NormalizeBigInt(sa as I8, out)
+		}
+		let out = LimbAllocZeros(bl)
+		LimbSubInto(other.limbs, self.limbs, out)
+		NormalizeBigInt(sb as I8, out)
+	}
+
+	/// Subtracts `other` from `self`.
+	pub fun Sub(self, other: BigInt) -> BigInt {
+		self.Add(other.Neg())
+	}
+
+	/// Multiplies two big integers.
+	pub fun Mul(self, other: BigInt) -> BigInt {
+		if self.sign == 0 as I8 || other.sign == 0 as I8 { return BigInt.Zero() }
+		let out = LimbAllocZeros(self.limbs.Len() + other.limbs.Len())
+		LimbMulInto(self.limbs, other.limbs, out)
+		let sign = if self.sign as I64 * other.sign as I64 < 0 { -1 as I8 } else { 1 as I8 }
+		NormalizeBigInt(sign, out)
+	}
+
+	/// Multiplies by `10^k` for `k >= 0`.
+	pub fun MulPow10(self, k: I64) -> BigInt {
+		if self.sign == 0 as I8 || k <= 0 { return self }
+		let qLimbs = k / LIMB_DIGITS
+		let remDigits = (k % LIMB_DIGITS) as I32
+		let fracMul = POW10_U64[remDigits] as U32
+		let out = LimbAllocZeros(self.limbs.Len() + qLimbs + 1)
+		LimbMulPow10Into(self.limbs, qLimbs, fracMul, out)
+		NormalizeBigInt(self.sign, out)
+	}
+
+	/// Builds `10^k` for `k >= 0`.
+	pub fun Pow10(k: I64) -> BigInt {
+		if k < 0 { return BigInt.Zero() }
+		let qLimbs = k / LIMB_DIGITS
+		let remDigits = (k % LIMB_DIGITS) as I32
+		let limbs = LimbAllocZeros(qLimbs + 1)
+		limbs.Set(qLimbs, POW10_U64[remDigits] as U32)
+		BigInt{ sign: 1 as I8; limbs: limbs }
+	}
+
+	/// Divides by a positive small limb `0 < d < 10^9`, returning the truncated quotient.
+	pub fun DivSmall(self, d: U32) -> BigInt {
+		if self.sign == 0 as I8 || d == 0 as U32 { return BigInt.Zero() }
+		let out = LimbAllocZeros(self.limbs.Len())
+		_ = LimbDivSmallInto(self.limbs, d, out)
+		NormalizeBigInt(self.sign, out)
+	}
+
+	/// Divides by a small limb `0 < d <= 10^9`, returning the quotient and `U32` remainder.
+	pub fun DivRemSmall(self, d: U32) -> BigIntSmallDivRem {
+		if self.sign == 0 as I8 || d == 0 as U32 {
+			return BigIntSmallDivRem{ q: BigInt.Zero(); r: 0 as U32 }
+		}
+		let out = LimbAllocZeros(self.limbs.Len())
+		let rem = LimbDivSmallInto(self.limbs, d, out)
+		let q = NormalizeBigInt(self.sign, out)
+		BigIntSmallDivRem{ q: q; r: rem }
+	}
+
+	/// Divides with truncation toward zero, returning quotient and remainder.
+	pub fun DivRem(self, other: BigInt) -> BigIntDivRem ! DecimalError {
+		if other.sign == 0 as I8 {
+			return .Err(DecimalError.DivisionByZero("decimal: division by zero"))
+		}
+		if self.sign == 0 as I8 {
+			return .Ok(BigIntDivRem{ q: BigInt.Zero(); r: BigInt.Zero() })
+		}
+		let qr = LimbDivModAbs(self.limbs, other.limbs)
+		let qSign = if self.sign as I64 * other.sign as I64 < 0 { -1 as I8 } else { 1 as I8 }
+		let q = NormalizeBigInt(qSign, qr.q)
+		let r = NormalizeBigInt(self.sign, qr.r)
+		.Ok(BigIntDivRem{ q: q; r: r })
+	}
+
+	/// Truncating integer division.
+	pub fun Div(self, other: BigInt) -> BigInt ! DecimalError {
+		let qr = try self.DivRem(other)
+		.Ok(qr.q)
+	}
+
+	/// Truncating integer remainder (sign follows the dividend).
+	pub fun Rem(self, other: BigInt) -> BigInt ! DecimalError {
+		let qr = try self.DivRem(other)
+		.Ok(qr.r)
+	}
+
+	/// Raises this integer to a non-negative integer power using default limits.
+	pub fun Pow(self, exp: I64) -> BigInt ! DecimalError {
+		self.PowWith(exp, DecimalLimits.Default())
+	}
+
+	/// Raises this integer to a non-negative integer power under explicit resource limits.
+	pub fun PowWith(self, exp: I64, limits: DecimalLimits) -> BigInt ! DecimalError {
+		if !limits.IsValid() {
+			return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
+		}
+		if exp < 0 {
+			return .Err(DecimalError.InvalidSyntax("decimal: negative integer exponent"))
+		}
+		if exp == 0 { return .Ok(BigInt.One()) }
+		if self.sign == 0 as I8 { return .Ok(BigInt.Zero()) }
+		if self.limbs.Len() == 1 && self.limbs[0] == 1 as U32 {
+			if self.sign > 0 as I8 || exp % 2 == 0 { return .Ok(BigInt.One()) }
+			return .Ok(BigInt.One().Neg())
+		}
+		if exp > limits.maxPowExp {
+			return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxPowExp"))
+		}
+		var result = BigInt.One()
+		var base = self
+		var e = exp
+		for e > 0 {
+			if e % 2 == 1 {
+				if !result.IsZero() && !base.IsZero() {
+					if result.DigitCount() + base.DigitCount() - 1 > limits.maxDigits {
+						return .Err(DecimalError.LimitExceeded("decimal: power result exceeds maxDigits"))
+					}
+				}
+				result = result.Mul(base)
+				if result.DigitCount() > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: power result exceeds maxDigits"))
+				}
+			}
+			e = e / 2
+			if e > 0 {
+				let bd = base.DigitCount()
+				if bd > 0 && bd * 2 - 1 > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: power result exceeds maxDigits"))
+				}
+				base = base.Mul(base)
+				if base.DigitCount() > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: power result exceeds maxDigits"))
+				}
+			}
+		}
+		.Ok(result)
+	}
+
+	/// Computes the non-negative greatest common divisor.
+	pub fun Gcd(self, other: BigInt) -> BigInt {
+		var a = self.Abs()
+		var b = other.Abs()
+		for !b.IsZero() {
+			let r = match a.DivRem(b) {
+				.Ok(dr) => dr.r
+				.Err(_) => BigInt.Zero()
+			}
+			a = b
+			b = r
+		}
+		a
+	}
+
+	/// Returns `floor(sqrt(self))` for non-negative values (returns zero for negative input).
+	pub fun SqrtFloor(self) -> BigInt {
+		if self.sign <= 0 as I8 { return BigInt.Zero() }
+		if self.limbs.Len() == 1 && self.limbs[0] == 1 as U32 { return BigInt.One() }
+		let d = self.DigitCount()
+		var x = BigInt.Pow10((d + 1) / 2)
+		for {
+			let q = match self.DivRem(x) {
+				.Ok(dr) => dr.q
+				.Err(_) => BigInt.Zero()
+			}
+			let y = x.Add(q).DivSmall(2 as U32)
+			if y.CompareI64(x) >= 0 { break }
+			x = y
+		}
+		x
+	}
+
+	/// Parses a base-10 integer with optional leading `+`/`-` under default limits.
+	pub fun Parse(s: String) -> BigInt ! DecimalError {
+		BigInt.ParseWith(s, DecimalLimits.Default())
+	}
+
+	/// Parses a base-10 integer with optional leading `+`/`-` under explicit limits.
+	pub fun ParseWith(s: String, limits: DecimalLimits) -> BigInt ! DecimalError {
+		if !limits.IsValid() {
+			return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
+		}
+		let n = s.Len()
+		if n == 0 {
+			return .Err(DecimalError.InvalidSyntax("decimal: empty integer input"))
+		}
+		var pos: I64 = 0
+		var neg = false
+		let first = s.ByteAt(0)
+		if first == b'-' {
+			neg = true
+			pos = 1
+		} else if first == b'+' {
+			pos = 1
+		}
+		if pos >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing digits"))
+		}
+		var start = pos
+		for start < n && s.ByteAt(start) == b'0' {
+			start += 1
+		}
+		if start == n { return .Ok(BigInt.Zero()) }
+		var i = start
+		for i < n {
+			let b = s.ByteAt(i)
+			if b < b'0' || b > b'9' {
+				return .Err(DecimalError.InvalidSyntax("decimal: invalid integer digit"))
+			}
+			i += 1
+		}
+		let digits = n - start
+		if digits > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: integer exceeds maxDigits"))
+		}
+		let limbCount = (digits + LIMB_DIGITS - 1) / LIMB_DIGITS
+		let limbs = List[U32].WithCapacity(limbCount)
+		var end = n
+		for end > start {
+			var chunkStart = end - LIMB_DIGITS
+			if chunkStart < start {
+				chunkStart = start
+			}
+			var v: U64 = 0
+			var j = chunkStart
+			for j < end {
+				v = v * 10 as U64 + (s.ByteAt(j) - b'0') as U64
+				j += 1
+			}
+			limbs.Push(v as U32)
+			end = chunkStart
+		}
+		let sign = if neg { -1 as I8 } else { 1 as I8 }
+		.Ok(BigInt{ sign: sign; limbs: limbs })
+	}
+
+	/// Converts the magnitude to `U64`, returning `.Overflow` when it does not fit.
+	pub fun ToU64Checked(self) -> U64 ! DecimalError {
+		if self.sign == 0 as I8 { return .Ok(0 as U64) }
+		let len = self.limbs.Len()
+		if len > 3 {
+			return .Err(DecimalError.Overflow("decimal: integer overflows U64"))
+		}
+		var mag: U64 = 0
+		var i = len - 1
+		for i >= 0 {
+			let limb = self.limbs[i] as U64
+			if mag > (MAX_U64 - limb) / LIMB_BASE {
+				return .Err(DecimalError.Overflow("decimal: integer overflows U64"))
+			}
+			mag = mag * LIMB_BASE + limb
+			i -= 1
+		}
+		.Ok(mag)
+	}
+
+	/// Converts to `I64`, returning `.Overflow` outside `[I64.MIN, I64.MAX]`.
+	pub fun ToI64Checked(self) -> I64 ! DecimalError {
+		if self.sign == 0 as I8 { return .Ok(0) }
+		let mag = try self.ToU64Checked()
+		let maxPos: U64 = 0x7FFFFFFFFFFFFFFF as U64
+		let minMag: U64 = 0x8000000000000000 as U64
+		if self.sign > 0 as I8 {
+			if mag > maxPos {
+				return .Err(DecimalError.Overflow("decimal: integer overflows I64"))
+			}
+			return .Ok(mag as I64)
+		}
+		if mag > minMag {
+			return .Err(DecimalError.Overflow("decimal: integer underflows I64"))
+		}
+		if mag == minMag { return .Ok(-9223372036854775807 - 1) }
+		.Ok(-(mag as I64))
+	}
+}
+
+def BigInt: ToString {
+	/// Formats this integer in canonical base-10 notation.
+	pub fun ToString(self) -> String {
+		if self.sign == 0 as I8 { return "0" }
+		let sb = StringBuilder.New()
+		if self.sign < 0 as I8 {
+			sb.Append("-")
+		}
+		let len = self.limbs.Len()
+		sb.AppendU64(self.limbs[len - 1] as U64)
+		var i = len - 2
+		for i >= 0 {
+			let v = self.limbs[i] as U64
+			var div: U64 = 100000000 as U64
+			for div > 0 as U64 {
+				let digit = v / div % 10 as U64
+				sb.AppendByte((b'0' as U64 + digit) as U8)
+				div = div / 10 as U64
+			}
+			i -= 1
+		}
+		sb.Build()
+	}
+}

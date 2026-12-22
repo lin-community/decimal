@@ -1,0 +1,10 @@
+[package]
+name = "decimal"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Pure-Lin, zero-dependency arbitrary-precision BigInt and financial Decimal arithmetic library."
+description_zh = "纯 Lin 零依赖任意精度 BigInt 与金融级 Decimal 算术库。"
+license = "Apache-2.0"
+
+[dependencies]

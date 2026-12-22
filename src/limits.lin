@@ -1,0 +1,108 @@
+//! Precision, rounding, and resource-budget configuration for `Decimal`.
+
+/// Default significant-digit precision (IEEE 754 decimal128 / Python / C# financial standard).
+pub const DEFAULT_PRECISION: I64 = 28
+/// Default maximum number of significant coefficient digits.
+pub const DEFAULT_MAX_DIGITS: I64 = 10000
+/// Default maximum absolute decimal scale.
+pub const DEFAULT_MAX_SCALE: I64 = 10000
+/// Default maximum scientific-notation exponent magnitude.
+pub const DEFAULT_MAX_EXPONENT: I64 = 100000
+/// Default maximum integer exponent accepted by `Pow`.
+pub const DEFAULT_MAX_POW_EXP: I64 = 10000
+
+/// IEEE 754 / financial rounding modes.
+pub enum RoundingMode {
+	/// Round to nearest, ties to even (banker's rounding; default).
+	HalfEven
+	/// Round to nearest, ties away from zero.
+	HalfUp
+	/// Round to nearest, ties toward zero.
+	HalfDown
+	/// Round away from zero.
+	Up
+	/// Truncate toward zero.
+	Down
+	/// Round toward positive infinity.
+	Ceiling
+	/// Round toward negative infinity.
+	Floor
+}
+
+def RoundingMode: ToString {
+	/// Returns the canonical name of this rounding mode.
+	pub fun ToString(self) -> String {
+		match self {
+			.HalfEven => "HalfEven"
+			.HalfUp => "HalfUp"
+			.HalfDown => "HalfDown"
+			.Up => "Up"
+			.Down => "Down"
+			.Ceiling => "Ceiling"
+			.Floor => "Floor"
+		}
+	}
+}
+
+/// Hard resource limits enforced before allocation or expansion.
+pub struct DecimalLimits {
+	pub maxDigits: I64 = 10000
+	pub maxScale: I64 = 10000
+	pub maxExponent: I64 = 100000
+	pub maxPowExp: I64 = 10000
+}
+
+def DecimalLimits {
+	/// Returns the default limits (`maxDigits = 10000`, `maxScale = 10000`,
+	/// `maxExponent = 100000`, `maxPowExp = 10000`).
+	pub fun Default() -> DecimalLimits {
+		DecimalLimits{
+			maxDigits: DEFAULT_MAX_DIGITS
+			maxScale: DEFAULT_MAX_SCALE
+			maxExponent: DEFAULT_MAX_EXPONENT
+			maxPowExp: DEFAULT_MAX_POW_EXP
+		}
+	}
+
+	/// Returns `true` when every limit is positive (except `maxScale`, which may be zero).
+	pub fun IsValid(self) -> Bool {
+		self.maxDigits > 0 && self.maxScale >= 0 && self.maxExponent >= 0 && self.maxPowExp >= 0
+	}
+}
+
+/// Arithmetic context controlling division/sqrt precision and rounding.
+pub struct DecimalContext {
+	pub precision: I64 = 28
+	pub rounding: RoundingMode = .HalfEven
+	pub limits: DecimalLimits = DecimalLimits{}
+}
+
+def DecimalContext {
+	/// Returns the default context: 28 significant digits, `HalfEven` rounding, default limits.
+	pub fun Default() -> DecimalContext {
+		DecimalContext{
+			precision: DEFAULT_PRECISION
+			rounding: .HalfEven
+			limits: DecimalLimits.Default()
+		}
+	}
+
+	/// Creates a context with the given significant-digit precision and rounding mode.
+	pub fun New(precision: I64, rounding: RoundingMode) -> DecimalContext {
+		DecimalContext{
+			precision: precision
+			rounding: rounding
+			limits: DecimalLimits.Default()
+		}
+	}
+
+	/// Creates a context with explicit precision, rounding mode, and resource limits.
+	pub fun WithLimits(precision: I64, rounding: RoundingMode, limits: DecimalLimits) -> DecimalContext {
+		DecimalContext{ precision: precision; rounding: rounding; limits: limits }
+	}
+
+	/// Returns `true` when precision and limits are within supported bounds.
+	pub fun IsValid(self) -> Bool {
+		self.limits.IsValid() && self.precision > 0 && self.precision <= self.limits.maxDigits
+	}
+}

@@ -1,0 +1,80 @@
+//! Structured error types shared by `BigInt` and `Decimal`.
+
+/// Classification of arbitrary-precision integer and decimal failures.
+pub enum DecimalErrorKind {
+	/// Input text was not a valid decimal/integer literal, or an operation domain was invalid.
+	InvalidSyntax
+	/// A division or remainder operation used a zero divisor.
+	DivisionByZero
+	/// A result did not fit the requested fixed-width integer range.
+	Overflow
+	/// A configured digit, scale, exponent, or power budget was exceeded before allocation.
+	LimitExceeded
+	/// An explicit target scale was outside the supported range.
+	InvalidScale
+}
+
+def DecimalErrorKind: ToString {
+	/// Returns the canonical lowercase name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidSyntax => "invalid syntax"
+			.DivisionByZero => "division by zero"
+			.Overflow => "overflow"
+			.LimitExceeded => "limit exceeded"
+			.InvalidScale => "invalid scale"
+		}
+	}
+}
+
+/// Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+pub struct DecimalError {
+	pub kind: DecimalErrorKind
+	pub message: String
+}
+
+def DecimalError {
+	/// Creates a new error with `kind` and `message`.
+	@NoGC
+	pub fun New(kind: DecimalErrorKind, message: String) -> DecimalError {
+		DecimalError{ kind: kind; message: message }
+	}
+
+	/// Creates an `.InvalidSyntax` error.
+	@NoGC
+	pub fun InvalidSyntax(message: String) -> DecimalError {
+		DecimalError{ kind: .InvalidSyntax; message: message }
+	}
+
+	/// Creates a `.DivisionByZero` error.
+	@NoGC
+	pub fun DivisionByZero(message: String) -> DecimalError {
+		DecimalError{ kind: .DivisionByZero; message: message }
+	}
+
+	/// Creates an `.Overflow` error.
+	@NoGC
+	pub fun Overflow(message: String) -> DecimalError {
+		DecimalError{ kind: .Overflow; message: message }
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(message: String) -> DecimalError {
+		DecimalError{ kind: .LimitExceeded; message: message }
+	}
+
+	/// Creates an `.InvalidScale` error.
+	@NoGC
+	pub fun InvalidScale(message: String) -> DecimalError {
+		DecimalError{ kind: .InvalidScale; message: message }
+	}
+}
+
+def DecimalError: ToString {
+	/// Formats this error as `message`, or as the kind name when `message` is empty.
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() }
+		self.message
+	}
+}

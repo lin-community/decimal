@@ -1,0 +1,370 @@
+//! Base-10^9 `U32` limb arithmetic kernels (`@NoGC`) for arbitrary-precision integers.
+//!
+//! Limbs are little-endian (`limbs[0]` is the least significant). Every normalized limb is in
+//! `[0, 999_999_999]`, so a single `U64` product plus carry always fits with room to spare.
+
+/// Base of the limb radix as `U64` (`10^9`).
+pub const LIMB_BASE: U64 = 1000000000 as U64
+/// Base of the limb radix as `U32` (`10^9`).
+pub const LIMB_BASE_U32: U32 = 1000000000 as U32
+/// Number of decimal digits per limb.
+pub const LIMB_DIGITS: I64 = 9
+
+/// Powers of ten `10^0 .. 10^18` used by decimal digit extraction and fast rounding.
+pub const POW10_U64: Slice[U64] = [1 as U64, 10 as U64, 100 as U64, 1000 as U64, 10000 as U64, 100000 as U64, 1000000 as U64, 10000000 as U64, 100000000 as U64, 1000000000 as U64, 10000000000 as U64, 100000000000 as U64, 1000000000000 as U64, 10000000000000 as U64, 100000000000000 as U64, 1000000000000000 as U64, 10000000000000000 as U64, 100000000000000000 as U64, 1000000000000000000 as U64]
+
+/// Maximum `U64` value.
+pub const MAX_U64: U64 = 0xFFFFFFFFFFFFFFFF as U64
+
+/// Allocates a `List[U32]` filled with `n` zero limbs (non-`@NoGC` allocation helper).
+pub fun LimbAllocZeros(n: I64) -> List[U32] {
+	let out = List[U32].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0 as U32)
+		i += 1
+	}
+	out
+}
+
+/// Copies `count` limbs from `src` into `dst` starting at index 0.
+@NoGC
+pub fun LimbCopyInto(src: List[U32], dst: List[U32], count: I64) {
+	var i: I64 = 0
+	for i < count {
+		dst.Set(i, src[i])
+		i += 1
+	}
+}
+
+/// Removes high-order zero limbs from `a` in place.
+@NoGC
+pub fun LimbTrim(var a: List[U32]) {
+	for a.Len() > 0 && a[a.Len() - 1] == 0 as U32 {
+		_ = a.Pop()
+	}
+}
+
+/// Compares magnitudes `a` and `b`; returns `-1`, `0`, or `1`.
+@NoGC
+pub fun LimbCmp(a: List[U32], b: List[U32]) -> I64 {
+	let al = a.Len()
+	let bl = b.Len()
+	if al != bl {
+		if al < bl { return -1 }
+		return 1
+	}
+	var i = al - 1
+	for i >= 0 {
+		let av = a[i]
+		let bv = b[i]
+		if av != bv {
+			if av < bv { return -1 }
+			return 1
+		}
+		i -= 1
+	}
+	0
+}
+
+/// Writes `out = a + b` for non-negative magnitudes.
+/// `out` must have at least `max(a.Len(), b.Len()) + 1` pre-allocated limbs.
+@NoGC
+pub fun LimbAddInto(a: List[U32], b: List[U32], out: List[U32]) {
+	let al = a.Len()
+	let bl = b.Len()
+	let n = if al > bl { al } else { bl }
+	var carry: U64 = 0
+	var i: I64 = 0
+	for i < n {
+		var sum = carry
+		if i < al {
+			sum += a[i] as U64
+		}
+		if i < bl {
+			sum += b[i] as U64
+		}
+		if sum >= LIMB_BASE {
+			out.Set(i, (sum - LIMB_BASE) as U32)
+			carry = 1
+		} else {
+			out.Set(i, sum as U32)
+			carry = 0
+		}
+		i += 1
+	}
+	if carry != 0 {
+		out.Set(n, carry as U32)
+	} else {
+		out.Set(n, 0 as U32)
+	}
+}
+
+/// Writes `out = a - b` for magnitudes with `a >= b`.
+/// `out` must have at least `a.Len()` pre-allocated limbs.
+@NoGC
+pub fun LimbSubInto(a: List[U32], b: List[U32], out: List[U32]) {
+	let al = a.Len()
+	let bl = b.Len()
+	var borrow: U64 = 0
+	var i: I64 = 0
+	for i < al {
+		let av = a[i] as U64
+		var sub = borrow
+		if i < bl {
+			sub += b[i] as U64
+		}
+		if av >= sub {
+			out.Set(i, (av - sub) as U32)
+			borrow = 0
+		} else {
+			out.Set(i, (av + LIMB_BASE - sub) as U32)
+			borrow = 1
+		}
+		i += 1
+	}
+}
+
+/// Writes `out = a * b` using schoolbook limb multiplication.
+/// `out` must have at least `a.Len() + b.Len()` pre-allocated limbs.
+@NoGC
+pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
+	let al = a.Len()
+	let bl = b.Len()
+	let total = al + bl
+	var z: I64 = 0
+	for z < total {
+		out.Set(z, 0 as U32)
+		z += 1
+	}
+	var i: I64 = 0
+	for i < al {
+		let ai = a[i] as U64
+		var carry: U64 = 0
+		var j: I64 = 0
+		for j < bl {
+			let t = out[i + j] as U64 + ai * b[j] as U64 + carry
+			out.Set(i + j, (t % LIMB_BASE) as U32)
+			carry = t / LIMB_BASE
+			j += 1
+		}
+		var pos = i + bl
+		for carry != 0 && pos < total {
+			let t = out[pos] as U64 + carry
+			out.Set(pos, (t % LIMB_BASE) as U32)
+			carry = t / LIMB_BASE
+			pos += 1
+		}
+		i += 1
+	}
+}
+
+/// Writes `out = a * m` where `m < 10^9`.
+/// `out` must have at least `a.Len() + 1` pre-allocated limbs; the final carry is written at `out[a.Len()]`.
+@NoGC
+pub fun LimbMulSmallInto(a: List[U32], m: U32, out: List[U32]) {
+	let al = a.Len()
+	var carry: U64 = 0
+	var i: I64 = 0
+	for i < al {
+		let t = a[i] as U64 * m as U64 + carry
+		out.Set(i, (t % LIMB_BASE) as U32)
+		carry = t / LIMB_BASE
+		i += 1
+	}
+	out.Set(al, carry as U32)
+}
+
+/// Writes `out = a / d` for `0 < d < 10^9`; returns the remainder.
+/// `out` must have at least `a.Len()` pre-allocated limbs.
+@NoGC
+pub fun LimbDivSmallInto(a: List[U32], d: U32, out: List[U32]) -> U32 {
+	let al = a.Len()
+	let dv = d as U64
+	var rem: U64 = 0
+	var i = al - 1
+	for i >= 0 {
+		let cur = rem * LIMB_BASE + a[i] as U64
+		out.Set(i, (cur / dv) as U32)
+		rem = cur % dv
+		i -= 1
+	}
+	rem as U32
+}
+
+/// Writes `out = a * 10^(9*qLimbs) * fracMul` where `fracMul < 10^9`.
+/// `out` must have at least `a.Len() + qLimbs + 1` pre-allocated limbs.
+@NoGC
+pub fun LimbMulPow10Into(a: List[U32], qLimbs: I64, fracMul: U32, out: List[U32]) {
+	let al = a.Len()
+	var i: I64 = 0
+	for i < qLimbs {
+		out.Set(i, 0 as U32)
+		i += 1
+	}
+	var carry: U64 = 0
+	i = 0
+	for i < al {
+		let t = a[i] as U64 * fracMul as U64 + carry
+		out.Set(i + qLimbs, (t % LIMB_BASE) as U32)
+		carry = t / LIMB_BASE
+		i += 1
+	}
+	out.Set(al + qLimbs, carry as U32)
+}
+
+/// Returns the number of decimal digits of the magnitude `a` (`0` for an empty list).
+@NoGC
+pub fun LimbDigitCount(a: List[U32]) -> I64 {
+	let al = a.Len()
+	if al == 0 { return 0 }
+	var top = a[al - 1] as U64
+	var d: I64 = (al - 1) * LIMB_DIGITS
+	for top > 0 {
+		top = top / 10 as U64
+		d += 1
+	}
+	d
+}
+
+/// Extracts the decimal digit at position `fromRight` (`0` is the units digit) of magnitude `a`.
+@NoGC
+pub fun LimbDigitAt(a: List[U32], fromRight: I64) -> U32 {
+	if fromRight < 0 { return 0 as U32 }
+	let limbIndex = fromRight / LIMB_DIGITS
+	if limbIndex >= a.Len() { return 0 as U32 }
+	var val = a[limbIndex]
+	var pos = fromRight % LIMB_DIGITS
+	for pos > 0 {
+		val = val / 10 as U32
+		pos -= 1
+	}
+	val % 10 as U32
+}
+
+/// Knuth Algorithm D core division: writes quotient digits of `u / v` into `q` and leaves the
+/// remainder in the low limbs of `u`.
+///
+/// Preconditions: `v` has `n >= 2` normalized limbs with `v[n-1] >= 5 * 10^8`;
+/// `u` has `n + m + 1` limbs with `m = u.Len() - v.Len() - 1 >= 0`;
+/// `q` has `m + 1` pre-allocated limbs.
+@NoGC
+pub fun LimbDivKnuthCore(u: List[U32], v: List[U32], q: List[U32]) {
+	let n = v.Len()
+	let m = u.Len() - n - 1
+	let vn1 = v[n - 1] as U64
+	let vn2 = v[n - 2] as U64
+	var j = m
+	for j >= 0 {
+		let un = u[j + n] as U64
+		let un1 = u[j + n - 1] as U64
+		let num = un * LIMB_BASE + un1
+		var qhat = num / vn1
+		var rhat = num % vn1
+		let un2 = u[j + n - 2] as U64
+		for qhat >= LIMB_BASE || qhat * vn2 > LIMB_BASE * rhat + un2 {
+			qhat -= 1
+			rhat += vn1
+			if rhat >= LIMB_BASE { break }
+		}
+		// Multiply and subtract qhat * v from u[j .. j+n].
+		var borrow: U64 = 0
+		var carry: U64 = 0
+		var i: I64 = 0
+		for i < n {
+			let p = qhat * v[i] as U64 + carry
+			carry = p / LIMB_BASE
+			let pl = p % LIMB_BASE
+			let sub = pl + borrow
+			let ui = u[j + i] as U64
+			if ui >= sub {
+				u.Set(j + i, (ui - sub) as U32)
+				borrow = 0
+			} else {
+				u.Set(j + i, (ui + LIMB_BASE - sub) as U32)
+				borrow = 1
+			}
+			i += 1
+		}
+		let subTop = carry + borrow
+		let top = u[j + n] as U64
+		if top >= subTop {
+			u.Set(j + n, (top - subTop) as U32)
+			q.Set(j, qhat as U32)
+		} else {
+			// qhat was one too large: add back one divisor limb.
+			qhat -= 1
+			q.Set(j, qhat as U32)
+			u.Set(j + n, (top + LIMB_BASE - subTop) as U32)
+			var addCarry: U64 = 0
+			i = 0
+			for i < n {
+				let s = u[j + i] as U64 + v[i] as U64 + addCarry
+				if s >= LIMB_BASE {
+					u.Set(j + i, (s - LIMB_BASE) as U32)
+					addCarry = 1
+				} else {
+					u.Set(j + i, s as U32)
+					addCarry = 0
+				}
+				i += 1
+			}
+			u.Set(j + n, ((u[j + n] as U64 + addCarry) % LIMB_BASE) as U32)
+		}
+		j -= 1
+	}
+}
+
+/// Quotient and remainder pair returned by `LimbDivModAbs`.
+pub struct LimbDivModResult {
+	pub q: List[U32]
+	pub r: List[U32]
+}
+
+/// Divides normalized magnitudes `u / v`, returning quotient and remainder (both normalized).
+/// Requires `v` to be non-zero.
+pub fun LimbDivModAbs(u: List[U32], v: List[U32]) -> LimbDivModResult {
+	let cmp = LimbCmp(u, v)
+	if cmp < 0 {
+		let r = List[U32].WithCapacity(u.Len())
+		var k: I64 = 0
+		for k < u.Len() {
+			r.Push(u[k])
+			k += 1
+		}
+		return LimbDivModResult{ q: List[U32].New(); r: r }
+	}
+	if cmp == 0 {
+		let q: List[U32] = [1 as U32]
+		return LimbDivModResult{ q: q; r: List[U32].New() }
+	}
+	let ul = u.Len()
+	let vl = v.Len()
+	if vl == 1 {
+		var q = LimbAllocZeros(ul)
+		let rem = LimbDivSmallInto(u, v[0], q)
+		LimbTrim(var q)
+		let r = List[U32].New()
+		if rem != 0 as U32 {
+			r.Push(rem)
+		}
+		return LimbDivModResult{ q: q; r: r }
+	}
+	// Knuth Algorithm D normalization.
+	let d = (LIMB_BASE / (v[vl - 1] as U64 + 1)) as U32
+	let uScaled = LimbAllocZeros(ul + 1)
+	LimbMulSmallInto(u, d, uScaled)
+	var vScaled = LimbAllocZeros(vl + 1)
+	LimbMulSmallInto(v, d, vScaled)
+	LimbTrim(var vScaled)
+	let m = ul - vl
+	var q = LimbAllocZeros(m + 1)
+	LimbDivKnuthCore(uScaled, vScaled, q)
+	LimbTrim(var q)
+	let remRaw = LimbAllocZeros(vl)
+	LimbCopyInto(uScaled, remRaw, vl)
+	var remOut = LimbAllocZeros(vl)
+	_ = LimbDivSmallInto(remRaw, d, remOut)
+	LimbTrim(var remOut)
+	LimbDivModResult{ q: q; r: remOut }
+}

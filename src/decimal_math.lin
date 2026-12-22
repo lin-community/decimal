@@ -1,0 +1,520 @@
+//! Decimal division, remainder, power, square root, rounding, and conversion kernels.
+
+import std.strings
+
+/// Rounds a scaled quotient `q + rem / denom` after dropping `dropDigits` decimal digits.
+fun RoundScaledQuotient(q: BigInt, rem: BigInt, denom: BigInt, dropDigits: I64, sign: I64, mode: RoundingMode) -> BigInt {
+	if dropDigits <= 0 {
+		let nonZero = !rem.IsZero()
+		let cmp = CompareTwiceBig(rem, denom)
+		if ShouldIncrement(cmp, nonZero, sign, mode, LowestLimbOdd(q)) {
+			return q.Add(BigInt.One())
+		}
+		return q
+	}
+	if dropDigits <= 9 {
+		// Fast scalar path: qLow < 10^drop fits U32, so the half comparison is exact without
+		// allocating the full rest/denominator products.
+		let d = POW10_U64[dropDigits] as U32
+		let qdr = q.DivRemSmall(d)
+		let half = d / 2 as U32
+		let qLow = qdr.r
+		var cmp: I64 = 0
+		if qLow < half {
+			cmp = -1
+		} else if qLow > half {
+			cmp = 1
+		} else if !rem.IsZero() {
+			cmp = 1
+		}
+		let nonZero = qLow != 0 as U32 || !rem.IsZero()
+		if ShouldIncrement(cmp, nonZero, sign, mode, LowestLimbOdd(qdr.q)) {
+			return qdr.q.Add(BigInt.One())
+		}
+		return qdr.q
+	}
+	let divisor = BigInt.Pow10(dropDigits)
+	let qdr = match q.DivRem(divisor) {
+		.Ok(v) => v
+		.Err(_) => BigIntDivRem{ q: q; r: BigInt.Zero() }
+	}
+	let rest = qdr.r.Mul(denom).Add(rem)
+	if qdr.r.IsZero() && rem.IsZero() { return qdr.q }
+	let denomTotal = divisor.Mul(denom)
+	let cmp = CompareTwiceBig(rest, denomTotal)
+	if ShouldIncrement(cmp, !rest.IsZero(), sign, mode, LowestLimbOdd(qdr.q)) {
+		return qdr.q.Add(BigInt.One())
+	}
+	qdr.q
+}
+
+fun ValidateContext(ctx: DecimalContext) -> ?DecimalError {
+	if !ctx.limits.IsValid() {
+		return .Some(DecimalError.LimitExceeded("decimal: invalid limits"))
+	}
+	if ctx.precision <= 0 {
+		return .Some(DecimalError.InvalidScale("decimal: precision must be positive"))
+	}
+	if ctx.precision > ctx.limits.maxDigits {
+		return .Some(DecimalError.LimitExceeded("decimal: precision exceeds maxDigits"))
+	}
+	.None
+}
+
+def Decimal {
+	/// Division using the default context (28 significant digits, `HalfEven`).
+	pub fun Div(self, other: Decimal) -> Decimal ! DecimalError {
+		self.DivWith(other, DecimalContext.Default())
+	}
+
+	/// Division rounded to `ctx.precision` significant digits using `ctx.rounding`.
+	pub fun DivWith(self, other: Decimal, ctx: DecimalContext) -> Decimal ! DecimalError {
+		if let .Some(e) = ValidateContext(ctx) {
+			return .Err(e)
+		}
+		if other.coeff.IsZero() {
+			return .Err(DecimalError.DivisionByZero("decimal: division by zero"))
+		}
+		if self.coeff.IsZero() { return .Ok(Decimal.Zero()) }
+		let p = ctx.precision
+		let limits = ctx.limits
+		let sign = self.coeff.sign as I64 * other.coeff.sign as I64
+		let A = self.coeff.Abs()
+		let B = other.coeff.Abs()
+		let digitsA = A.DigitCount()
+		let digitsB = B.DigitCount()
+		let eActual = digitsA - digitsB + other.scale as I64 - self.scale as I64
+		let resScale = p + 2 - eActual
+		if resScale > limits.maxScale + 8 || resScale < -limits.maxScale - 8 {
+			return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+		}
+		let shift = p + 2 - (digitsA - digitsB)
+		var q = BigInt.Zero()
+		var rem = BigInt.Zero()
+		var denom = B
+		if shift >= 0 {
+			let num = if shift == 0 { A } else { A.MulPow10(shift) }
+			if B.limbs.Len() == 1 {
+				let drs = num.DivRemSmall(B.limbs[0])
+				q = drs.q
+				rem = BigInt.FromU64(drs.r as U64)
+			} else {
+				let dr = try num.DivRem(B)
+				q = dr.q
+				rem = dr.r
+			}
+			denom = B
+		} else {
+			let denomB = B.MulPow10(-shift)
+			if denomB.limbs.Len() == 1 {
+				let drs = A.DivRemSmall(denomB.limbs[0])
+				q = drs.q
+				rem = BigInt.FromU64(drs.r as U64)
+			} else {
+				let dr = try A.DivRem(denomB)
+				q = dr.q
+				rem = dr.r
+			}
+			denom = denomB
+		}
+		if rem.IsZero() {
+			// Exact terminating division: strip trailing zeros down to the preferred scale.
+			var eCoeff = q
+			var eScale = resScale
+			let prefScale = self.scale as I64 - other.scale as I64
+			for eScale > prefScale && eCoeff.limbs.Len() > 0 && eCoeff.limbs[0] % 10 as U32 == 0 as U32 {
+				eCoeff = eCoeff.DivSmall(10 as U32)
+				eScale -= 1
+			}
+			if eCoeff.DigitCount() <= p {
+				if !CheckScale(eScale, limits) {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+				}
+				if eScale > 2147483647 || eScale < -2147483648 {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale overflows I32"))
+				}
+				let coeff = if sign < 0 { eCoeff.Neg() } else { eCoeff }
+				return .Ok(Decimal{ coeff: coeff; scale: eScale as I32 })
+			}
+		}
+		let qDigits = q.DigitCount()
+		if qDigits <= p {
+			let coeff = if sign < 0 { q.Neg() } else { q }
+			return .Ok(Decimal{ coeff: coeff; scale: resScale as I32 })
+		}
+		let drop = qDigits - p
+		let roundedMag = RoundScaledQuotient(q, rem, denom, drop, sign, ctx.rounding)
+		var coeffMag = roundedMag
+		var finalScale = resScale - drop
+		if coeffMag.DigitCount() > p {
+			coeffMag = coeffMag.DivSmall(10 as U32)
+			finalScale -= 1
+		}
+		if !CheckScale(finalScale, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+		}
+		if finalScale > 2147483647 || finalScale < -2147483648 {
+			return .Err(DecimalError.LimitExceeded("decimal: division scale overflows I32"))
+		}
+		if coeffMag.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: division result exceeds maxDigits"))
+		}
+		let coeff = if sign < 0 { coeffMag.Neg() } else { coeffMag }
+		.Ok(Decimal{ coeff: coeff; scale: finalScale as I32 })
+	}
+
+	/// Exact truncating division and remainder (`self == q * other + r`, `|r| < |other|`).
+	pub fun DivRem(self, other: Decimal) -> DecimalDivRem ! DecimalError {
+		let limits = DecimalLimits.Default()
+		if other.coeff.IsZero() {
+			return .Err(DecimalError.DivisionByZero("decimal: division by zero"))
+		}
+		if self.coeff.IsZero() {
+			return .Ok(DecimalDivRem{ q: Decimal.Zero(); r: Decimal.Zero() })
+		}
+		let sa = self.scale as I64
+		let sb = other.scale as I64
+		let common = if sa > sb { sa } else { sb }
+		if !CheckScale(common, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: remainder scale exceeds maxScale"))
+		}
+		let da = common - sa
+		let db = common - sb
+		if da > 0 && self.coeff.DigitCount() + da > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: remainder operand exceeds maxDigits"))
+		}
+		if db > 0 && other.coeff.DigitCount() + db > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: remainder operand exceeds maxDigits"))
+		}
+		let A = if da > 0 { self.coeff.MulPow10(da) } else { self.coeff }
+		let B = if db > 0 { other.coeff.MulPow10(db) } else { other.coeff }
+		let dr = try A.DivRem(B)
+		if dr.q.DigitCount() > limits.maxDigits || dr.r.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: remainder result exceeds maxDigits"))
+		}
+		.Ok(DecimalDivRem{
+			q: Decimal{ coeff: dr.q; scale: 0 }
+			r: Decimal{ coeff: dr.r; scale: common as I32 }
+		})
+	}
+
+	/// Remainder of truncating division (sign follows the dividend).
+	pub fun Rem(self, other: Decimal) -> Decimal ! DecimalError {
+		let dr = try self.DivRem(other)
+		.Ok(dr.r)
+	}
+
+	/// Raises to an integer power using the default context and limits.
+	pub fun Pow(self, exp: I64) -> Decimal ! DecimalError {
+		self.PowWith(exp, DecimalContext.Default())
+	}
+
+	/// Raises to an integer power under an explicit context; negative exponents use reciprocal division.
+	pub fun PowWith(self, exp: I64, ctx: DecimalContext) -> Decimal ! DecimalError {
+		if let .Some(e) = ValidateContext(ctx) {
+			return .Err(e)
+		}
+		let limits = ctx.limits
+		if exp > limits.maxPowExp || exp < -limits.maxPowExp {
+			return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxPowExp"))
+		}
+		if exp == 0 { return .Ok(Decimal.One()) }
+		let n = if exp < 0 { -exp } else { exp }
+		let sc = self.scale as I64
+		let absSc = if sc < 0 { -sc } else { sc }
+		if absSc > 0 && n > 9223372036854775807 / absSc {
+			return .Err(DecimalError.LimitExceeded("decimal: power scale overflows"))
+		}
+		let sProd = sc * n
+		if !CheckScale(sProd, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: power scale exceeds maxScale"))
+		}
+		let powMag = try self.coeff.Abs().PowWith(n, limits)
+		var coeff = powMag
+		if self.coeff.sign < 0 as I8 && n % 2 == 1 {
+			coeff = coeff.Neg()
+		}
+		if exp > 0 { return .Ok(Decimal{ coeff: coeff; scale: sProd as I32 }) }
+		let denom = Decimal{ coeff: coeff; scale: sProd as I32 }
+		Decimal.One().DivWith(denom, ctx)
+	}
+
+	/// Square root using the default context (28 significant digits, `HalfEven`).
+	pub fun Sqrt(self) -> Decimal ! DecimalError {
+		self.SqrtWith(DecimalContext.Default())
+	}
+
+	/// Square root rounded to `ctx.precision` significant digits using `ctx.rounding`.
+	pub fun SqrtWith(self, ctx: DecimalContext) -> Decimal ! DecimalError {
+		if let .Some(e) = ValidateContext(ctx) {
+			return .Err(e)
+		}
+		if self.coeff.sign < 0 as I8 {
+			return .Err(DecimalError.InvalidSyntax("decimal: square root of negative value"))
+		}
+		if self.coeff.IsZero() { return .Ok(Decimal.Zero()) }
+		let limits = ctx.limits
+		let p = ctx.precision
+		let A = self.coeff.Abs()
+		let d = A.DigitCount()
+		let s0 = self.scale as I64
+		var k = 2 * (p + 3) - d
+		if k < 0 {
+			k = 0
+		}
+		if k & 1 != s0 & 1 {
+			k += 1
+		}
+		let resScale = (k + s0) / 2
+		if resScale > limits.maxScale + 8 || resScale < -limits.maxScale - 8 {
+			return .Err(DecimalError.LimitExceeded("decimal: sqrt scale exceeds maxScale"))
+		}
+		let N = if k == 0 { A } else { A.MulPow10(k) }
+		let Q = N.SqrtFloor()
+		let fracNonZero = Q.Mul(Q).CompareI64(N) < 0
+		if !fracNonZero {
+			// Exact square root: trim trailing zeros to the shortest exact representation.
+			var eCoeff = Q
+			var eScale = resScale
+			for eScale > -limits.maxScale && eCoeff.limbs.Len() > 0 && eCoeff.limbs[0] % 10 as U32 == 0 as U32 {
+				eCoeff = eCoeff.DivSmall(10 as U32)
+				eScale -= 1
+			}
+			if eCoeff.DigitCount() <= p {
+				if !CheckScale(eScale, limits) {
+					return .Err(DecimalError.LimitExceeded("decimal: sqrt scale exceeds maxScale"))
+				}
+				if eScale > 2147483647 || eScale < -2147483648 {
+					return .Err(DecimalError.LimitExceeded("decimal: sqrt scale overflows I32"))
+				}
+				return .Ok(Decimal{ coeff: eCoeff; scale: eScale as I32 })
+			}
+		}
+		let qDigits = Q.DigitCount()
+		if qDigits <= p { return .Ok(Decimal{ coeff: Q; scale: resScale as I32 }) }
+		let drop = qDigits - p
+		let divisor = BigInt.Pow10(drop)
+		let qdr = match Q.DivRem(divisor) {
+			.Ok(v) => v
+			.Err(_) => BigIntDivRem{ q: Q; r: BigInt.Zero() }
+		}
+		let qHigh = qdr.q
+		let qLow = qdr.r
+		var cmp = CompareTwiceBig(qLow, divisor)
+		if cmp == 0 && fracNonZero {
+			cmp = 1
+		}
+		let nonZero = !qLow.IsZero() || fracNonZero
+		var mag = qHigh
+		if ShouldIncrement(cmp, nonZero, 1, ctx.rounding, LowestLimbOdd(qHigh)) {
+			mag = qHigh.Add(BigInt.One())
+		}
+		var finalScale = resScale - drop
+		if mag.DigitCount() > p {
+			mag = mag.DivSmall(10 as U32)
+			finalScale -= 1
+		}
+		if !CheckScale(finalScale, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: sqrt scale exceeds maxScale"))
+		}
+		if finalScale > 2147483647 || finalScale < -2147483648 {
+			return .Err(DecimalError.LimitExceeded("decimal: sqrt scale overflows I32"))
+		}
+		if mag.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: sqrt result exceeds maxDigits"))
+		}
+		.Ok(Decimal{ coeff: mag; scale: finalScale as I32 })
+	}
+
+	/// Rounds to `targetScale` decimal places using the default rounding (`HalfEven`).
+	pub fun Round(self, targetScale: I64) -> Decimal ! DecimalError {
+		self.RoundWith(targetScale, DecimalContext.Default().rounding)
+	}
+
+	/// Rounds to `targetScale` decimal places using explicit `mode`.
+	pub fun RoundWith(self, targetScale: I64, mode: RoundingMode) -> Decimal ! DecimalError {
+		let limits = DecimalLimits.Default()
+		if targetScale < -limits.maxScale || targetScale > limits.maxScale {
+			return .Err(DecimalError.InvalidScale("decimal: target scale out of range"))
+		}
+		let curScale = self.scale as I64
+		if targetScale == curScale { return .Ok(self) }
+		if targetScale > curScale {
+			let delta = targetScale - curScale
+			if self.coeff.IsZero() {
+				return .Ok(Decimal{ coeff: BigInt.Zero(); scale: targetScale as I32 })
+			}
+			if self.coeff.DigitCount() + delta > limits.maxDigits {
+				return .Err(DecimalError.LimitExceeded("decimal: rounding result exceeds maxDigits"))
+			}
+			let coeff = self.coeff.MulPow10(delta)
+			return .Ok(Decimal{ coeff: coeff; scale: targetScale as I32 })
+		}
+		let drop = curScale - targetScale
+		if self.coeff.IsZero() {
+			return .Ok(Decimal{ coeff: BigInt.Zero(); scale: targetScale as I32 })
+		}
+		let sign = self.coeff.sign as I64
+		let fm = FastMag(self.coeff)
+		if let .Some(mag) = fm {
+			if drop <= 18 {
+				let div = POW10_U64[drop]
+				let q = mag / div
+				let rem = mag % div
+				let nonZero = rem != 0 as U64
+				let cmp = CompareTwiceU64(rem, div)
+				let odd = q % 2 as U64 != 0 as U64
+				var qh = q
+				if ShouldIncrement(cmp, nonZero, sign, mode, odd) {
+					qh = qh + 1 as U64
+				}
+				let coeff = BigInt.FromMagSign(qh, sign)
+				if coeff.DigitCount() > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: rounding result exceeds maxDigits"))
+				}
+				return .Ok(Decimal{ coeff: coeff; scale: targetScale as I32 })
+			}
+		}
+		let absC = self.coeff.Abs()
+		let d = absC.DigitCount()
+		var resultMag = BigInt.Zero()
+		if drop > d {
+			if ShouldIncrement(-1, true, sign, mode, false) {
+				resultMag = BigInt.One()
+			}
+		} else if drop == d {
+			let divisor = BigInt.Pow10(drop)
+			let cmp = CompareTwiceBig(absC, divisor)
+			if ShouldIncrement(cmp, true, sign, mode, false) {
+				resultMag = BigInt.One()
+			}
+		} else {
+			let divisor = BigInt.Pow10(drop)
+			let dr = try absC.DivRem(divisor)
+			let nonZero = !dr.r.IsZero()
+			let cmp = CompareTwiceBig(dr.r, divisor)
+			if ShouldIncrement(cmp, nonZero, sign, mode, LowestLimbOdd(dr.q)) {
+				resultMag = dr.q.Add(BigInt.One())
+			} else {
+				resultMag = dr.q
+			}
+		}
+		if resultMag.IsZero() {
+			return .Ok(Decimal{ coeff: BigInt.Zero(); scale: targetScale as I32 })
+		}
+		if resultMag.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: rounding result exceeds maxDigits"))
+		}
+		let coeff = if sign < 0 { resultMag.Neg() } else { resultMag }
+		.Ok(Decimal{ coeff: coeff; scale: targetScale as I32 })
+	}
+
+	/// Rounds to `targetScale` decimal places (alias of `Round` with default rounding).
+	pub fun Quantize(self, targetScale: I64) -> Decimal ! DecimalError {
+		self.Round(targetScale)
+	}
+
+	/// Rounds to `targetScale` decimal places with explicit rounding mode.
+	pub fun QuantizeWith(self, targetScale: I64, mode: RoundingMode) -> Decimal ! DecimalError {
+		self.RoundWith(targetScale, mode)
+	}
+
+	/// Removes trailing fractional zeros (and normalizes zero to `scale = 0`).
+	pub fun Normalize(self) -> Decimal {
+		if self.coeff.IsZero() { return Decimal.Zero() }
+		var coeff = self.coeff
+		var scale = self.scale as I64
+		for scale > 0 && coeff.limbs.Len() > 0 && coeff.limbs[0] % 10 as U32 == 0 as U32 {
+			coeff = coeff.DivSmall(10 as U32)
+			scale -= 1
+		}
+		Decimal{ coeff: coeff; scale: scale as I32 }
+	}
+
+	/// Formats with exactly `fractionDigits` digits after the decimal point using `HalfEven`.
+	pub fun ToFixed(self, fractionDigits: I64) -> String ! DecimalError {
+		self.ToFixedWith(fractionDigits, .HalfEven)
+	}
+
+	/// Formats with exactly `fractionDigits` fractional digits using explicit `mode`.
+	pub fun ToFixedWith(self, fractionDigits: I64, mode: RoundingMode) -> String ! DecimalError {
+		let limits = DecimalLimits.Default()
+		if fractionDigits < 0 || fractionDigits > limits.maxScale {
+			return .Err(DecimalError.InvalidScale("decimal: invalid fixed fraction digits"))
+		}
+		let rounded = try self.RoundWith(fractionDigits, mode)
+		.Ok(rounded.ToString())
+	}
+
+	/// Converts to `I64` only when the value is an exact integer in `[I64.MIN, I64.MAX]`.
+	pub fun ToI64Checked(self) -> I64 ! DecimalError {
+		if self.coeff.IsZero() { return .Ok(0) }
+		let scale = self.scale as I64
+		let absCoeff = self.coeff.Abs()
+		let d = absCoeff.DigitCount()
+		var intMag = absCoeff
+		if scale > 0 {
+			if scale >= d {
+				return .Err(DecimalError.Overflow("decimal: value has a non-zero fractional part"))
+			}
+			let divisor = BigInt.Pow10(scale)
+			let dr = try absCoeff.DivRem(divisor)
+			if !dr.r.IsZero() {
+				return .Err(DecimalError.Overflow("decimal: value has a non-zero fractional part"))
+			}
+			intMag = dr.q
+		} else if scale < 0 {
+			let shift = -scale
+			if d + shift > 20 {
+				return .Err(DecimalError.Overflow("decimal: integer overflows I64"))
+			}
+			intMag = absCoeff.MulPow10(shift)
+		}
+		if self.coeff.sign < 0 as I8 {
+			intMag = intMag.Neg()
+		}
+		intMag.ToI64Checked()
+	}
+
+	/// Converts to the nearest IEEE-754 `F64` (may be infinite for very large magnitudes).
+	pub fun ToF64(self) -> F64 {
+		if self.coeff.IsZero() { return 0.0 }
+		let limbs = self.coeff.limbs
+		let len = limbs.Len()
+		let take = if len > 3 { 3 } else { len }
+		var mant = 0.0
+		var k: I64 = 0
+		for k < take {
+			let limb = limbs[len - 1 - k] as U64
+			mant = mant * 1000000000.0 + limb as F64
+			k += 1
+		}
+		let exp10 = (len - take) * LIMB_DIGITS - self.scale as I64
+		var res = mant
+		if exp10 > 0 {
+			if exp10 > 350 {
+				res = 1.0 / 0.0
+			} else {
+				var e = exp10
+				for e > 0 {
+					res = res * 10.0
+					e -= 1
+				}
+			}
+		} else if exp10 < 0 {
+			if exp10 < -400 {
+				res = 0.0
+			} else {
+				var e = -exp10
+				for e > 0 {
+					res = res / 10.0
+					e -= 1
+				}
+			}
+		}
+		if self.coeff.sign < 0 as I8 {
+			res = -res
+		}
+		res
+	}
+}

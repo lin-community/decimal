@@ -1,0 +1,554 @@
+//! Arbitrary-precision decimal numbers (`coeff * 10^-scale`) with IEEE/financial rounding.
+//!
+//! Includes `@NoGC` limb kernels for large operands and `I64`/`U64` fast paths for common
+//! 1~2-limb financial amounts. All operations enforce `DecimalLimits` before allocation.
+
+import std.strings
+
+/// Decimal value `coeff * 10^-scale`.
+///
+/// Trailing zeros are preserved in `coeff`/`scale` (e.g. `1.2300` parses with `scale = 4`).
+/// Use `Normalize()` to strip trailing fractional zeros.
+pub struct Decimal {
+	pub coeff: BigInt
+	pub scale: I32
+}
+
+/// Quotient and remainder pair returned by `Decimal.DivRem`.
+pub struct DecimalDivRem {
+	pub q: Decimal
+	pub r: Decimal
+}
+
+fun IsDigitByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+fun CheckScale(scale: I64, limits: DecimalLimits) -> Bool {
+	scale >= -limits.maxScale && scale <= limits.maxScale
+}
+
+/// Returns the `U64` magnitude of a 1~2-limb coefficient, or `None` for 3+ limb values.
+fun FastMag(c: BigInt) -> ?U64 {
+	if c.sign == 0 as I8 { return .Some(0 as U64) }
+	let len = c.limbs.Len()
+	if len > 2 { return .None }
+	if len == 1 { return .Some(c.limbs[0] as U64) }
+	.Some(c.limbs[1] as U64 * 1000000000 as U64 + c.limbs[0] as U64)
+}
+
+fun AlignFastMag(mag: U64, delta: I64) -> ?U64 {
+	if delta == 0 { return .Some(mag) }
+	if delta > 18 { return .None }
+	if mag == 0 as U64 { return .Some(0 as U64) }
+	let mul = POW10_U64[delta]
+	if mag > MAX_U64 / mul { return .None }
+	.Some(mag * mul)
+}
+
+fun CompareTwiceU64(rest: U64, denom: U64) -> I64 {
+	let twice = rest * 2 as U64
+	if twice < denom { return -1 }
+	if twice > denom { return 1 }
+	0
+}
+
+fun CompareTwiceBig(rest: BigInt, denom: BigInt) -> I64 {
+	rest.Add(rest).CompareI64(denom)
+}
+
+fun LowestLimbOdd(v: BigInt) -> Bool {
+	if v.IsZero() { return false }
+	v.limbs[0] % 2 as U32 != 0 as U32
+}
+
+fun ShouldIncrement(cmp: I64, nonZero: Bool, sign: I64, mode: RoundingMode, odd: Bool) -> Bool {
+	match mode {
+		.HalfEven => {
+			if cmp > 0 { return true }
+			if cmp == 0 { return odd }
+			false
+		}
+		.HalfUp => cmp >= 0
+		.HalfDown => cmp > 0
+		.Up => nonZero
+		.Down => false
+		.Ceiling => nonZero && sign > 0
+		.Floor => nonZero && sign < 0
+	}
+}
+
+fun ParseMantissaDigits(s: String, start: I64, end: I64, dotPos: I64, limits: DecimalLimits) -> BigInt ! DecimalError {
+	var fnz = start
+	for fnz < end && (fnz == dotPos || s.ByteAt(fnz) == b'0') {
+		fnz += 1
+	}
+	if fnz == end { return .Ok(BigInt.Zero()) }
+	var digits = end - fnz
+	if dotPos >= fnz && dotPos < end {
+		digits -= 1
+	}
+	if digits > limits.maxDigits {
+		return .Err(DecimalError.LimitExceeded("decimal: mantissa exceeds maxDigits"))
+	}
+	let limbs = List[U32].WithCapacity((digits + LIMB_DIGITS - 1) / LIMB_DIGITS)
+	var chunk: U64 = 0
+	var chunkDigits: I64 = 0
+	var i = end - 1
+	for i >= fnz {
+		if i != dotPos {
+			let b = s.ByteAt(i)
+			chunk = chunk + (b - b'0') as U64 * POW10_U64[chunkDigits]
+			chunkDigits += 1
+			if chunkDigits == LIMB_DIGITS {
+				limbs.Push(chunk as U32)
+				chunk = 0
+				chunkDigits = 0
+			}
+		}
+		i -= 1
+	}
+	if chunkDigits > 0 {
+		limbs.Push(chunk as U32)
+	}
+	.Ok(BigInt{ sign: 1 as I8; limbs: limbs })
+}
+
+fun CmpAbsScaled(la: List[U32], sa: I64, lb: List[U32], sb: I64) -> I64 {
+	let da = LimbDigitCount(la)
+	let db = LimbDigitCount(lb)
+	if da == 0 {
+		if db == 0 { return 0 }
+		return -1
+	}
+	if db == 0 { return 1 }
+	let effA = da - sa
+	let effB = db - sb
+	if effA != effB {
+		if effA < effB { return -1 }
+		return 1
+	}
+	let maxD = if da > db { da } else { db }
+	var p: I64 = 0
+	for p < maxD {
+		let digitA = if p < da { LimbDigitAt(la, da - 1 - p) } else { 0 as U32 }
+		let digitB = if p < db { LimbDigitAt(lb, db - 1 - p) } else { 0 as U32 }
+		if digitA != digitB {
+			if digitA < digitB { return -1 }
+			return 1
+		}
+		p += 1
+	}
+	0
+}
+
+def Decimal {
+	/// Returns `0` (`scale = 0`).
+	pub fun Zero() -> Decimal {
+		Decimal{ coeff: BigInt.Zero(); scale: 0 }
+	}
+
+	/// Returns `1` (`scale = 0`).
+	pub fun One() -> Decimal {
+		Decimal{ coeff: BigInt.One(); scale: 0 }
+	}
+
+	/// Builds an exact integer decimal from `I64`.
+	pub fun FromI64(v: I64) -> Decimal {
+		Decimal{ coeff: BigInt.FromI64(v); scale: 0 }
+	}
+
+	/// Builds a decimal directly from a coefficient and scale.
+	pub fun FromMantissaScale(coeff: BigInt, scale: I32) -> Decimal {
+		Decimal{ coeff: coeff; scale: scale }
+	}
+
+	/// Builds a decimal from a `BigInt` coefficient and `I64` scale.
+	pub fun FromBigIntScale(coeff: BigInt, scale: I64) -> Decimal {
+		Decimal{ coeff: coeff; scale: scale as I32 }
+	}
+
+	/// Parses decimal text using default limits (`DecimalLimits.Default()`).
+	///
+	/// Accepted grammar: optional `+`/`-`, decimal digits with at most one `.`, optional
+	/// scientific exponent `e`/`E` with optional `+`/`-`. No whitespace is accepted.
+	pub fun Parse(s: String) -> Decimal ! DecimalError {
+		Decimal.ParseWith(s, DecimalLimits.Default())
+	}
+
+	/// Parses decimal text under explicit resource limits.
+	pub fun ParseWith(s: String, limits: DecimalLimits) -> Decimal ! DecimalError {
+		if !limits.IsValid() {
+			return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
+		}
+		let n = s.Len()
+		if n == 0 { return .Err(DecimalError.InvalidSyntax("decimal: empty input")) }
+		var pos: I64 = 0
+		var neg = false
+		let first = s.ByteAt(0)
+		if first == b'-' {
+			neg = true
+			pos = 1
+		} else if first == b'+' {
+			pos = 1
+		}
+		if pos >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing digits"))
+		}
+		var mantEnd = pos
+		var dotPos: I64 = -1
+		var dotCount: I64 = 0
+		for mantEnd < n {
+			let b = s.ByteAt(mantEnd)
+			if b == b'e' || b == b'E' { break }
+			if b == b'.' {
+				dotCount += 1
+				if dotCount > 1 {
+					return .Err(DecimalError.InvalidSyntax("decimal: multiple decimal points"))
+				}
+				dotPos = mantEnd
+			} else if !IsDigitByte(b) {
+				return .Err(DecimalError.InvalidSyntax("decimal: invalid character in mantissa"))
+			}
+			mantEnd += 1
+		}
+		let mantLen = mantEnd - pos
+		if mantLen <= 0 {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing mantissa digits"))
+		}
+		let digitCount = if dotPos >= 0 { mantLen - 1 } else { mantLen }
+		if digitCount <= 0 {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing mantissa digits"))
+		}
+		var expVal: I64 = 0
+		var expNeg = false
+		if mantEnd < n {
+			var ep = mantEnd + 1
+			if ep >= n {
+				return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+			}
+			let eb = s.ByteAt(ep)
+			if eb == b'+' {
+				ep += 1
+			} else if eb == b'-' {
+				expNeg = true
+				ep += 1
+			}
+			if ep >= n {
+				return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+			}
+			var expDigits: I64 = 0
+			for ep < n {
+				let b = s.ByteAt(ep)
+				if !IsDigitByte(b) {
+					return .Err(DecimalError.InvalidSyntax("decimal: invalid exponent digit"))
+				}
+				let d = (b - b'0') as I64
+				if expVal > (limits.maxExponent - d) / 10 {
+					return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+				}
+				expVal = expVal * 10 + d
+				expDigits += 1
+				ep += 1
+			}
+			if expDigits == 0 {
+				return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+			}
+		}
+		if expVal > limits.maxExponent {
+			return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+		}
+		let fracDigits = if dotPos >= 0 { mantEnd - dotPos - 1 } else { 0 }
+		if fracDigits > limits.maxScale + limits.maxExponent {
+			return .Err(DecimalError.LimitExceeded("decimal: fractional digits exceed scale budget"))
+		}
+		var coeff = try ParseMantissaDigits(s, pos, mantEnd, dotPos, limits)
+		if coeff.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: coefficient exceeds maxDigits"))
+		}
+		let signedExp = if expNeg { -expVal } else { expVal }
+		let scale64 = fracDigits - signedExp
+		if !CheckScale(scale64, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: scale exceeds maxScale"))
+		}
+		if scale64 > 2147483647 || scale64 < -2147483648 {
+			return .Err(DecimalError.LimitExceeded("decimal: scale overflows I32"))
+		}
+		if neg {
+			coeff = coeff.Neg()
+		}
+		.Ok(Decimal{ coeff: coeff; scale: scale64 as I32 })
+	}
+
+	/// Returns `true` when the coefficient is zero.
+	pub fun IsZero(self) -> Bool {
+		self.coeff.IsZero()
+	}
+
+	/// Returns the absolute value.
+	pub fun Abs(self) -> Decimal {
+		Decimal{ coeff: self.coeff.Abs(); scale: self.scale }
+	}
+
+	/// Returns the arithmetic negation.
+	pub fun Neg(self) -> Decimal {
+		Decimal{ coeff: self.coeff.Neg(); scale: self.scale }
+	}
+
+	/// Compares two decimals numerically, returning `Ordering`.
+	pub fun Cmp(self, other: Decimal) -> Ordering {
+		let c = self.CompareI64(other)
+		if c < 0 { return .Less }
+		if c > 0 { return .Greater }
+		.Equal
+	}
+
+	/// Compares two decimals numerically, returning `-1`, `0`, or `1` (fast path + generic fallback).
+	pub fun CompareI64(self, other: Decimal) -> I64 {
+		let sa = self.coeff.sign as I64
+		let sb = other.coeff.sign as I64
+		if sa != sb {
+			if sa < sb { return -1 }
+			return 1
+		}
+		if sa == 0 { return 0 }
+		let fa = FastMag(self.coeff)
+		let fb = FastMag(other.coeff)
+		if let .Some(ma) = fa {
+			if let .Some(mb) = fb {
+				let sSelf = self.scale as I64
+				let sOther = other.scale as I64
+				let target = if sSelf > sOther { sSelf } else { sOther }
+				let am = AlignFastMag(ma, target - sSelf)
+				let bm = AlignFastMag(mb, target - sOther)
+				if let .Some(av) = am {
+					if let .Some(bv) = bm {
+						var c: I64 = 0
+						if av < bv {
+							c = -1
+						} else if av > bv {
+							c = 1
+						}
+						if sa > 0 { return c }
+						return -c
+					}
+				}
+			}
+		}
+		let c = CmpAbsScaled(self.coeff.limbs, self.scale as I64, other.coeff.limbs, other.scale as I64)
+		if sa > 0 { return c }
+		-c
+	}
+
+	/// Reference generic comparison (multi-limb decimal digit path), used for differential testing.
+	pub fun CmpGeneric(self, other: Decimal) -> Ordering {
+		let sa = self.coeff.sign as I64
+		let sb = other.coeff.sign as I64
+		if sa != sb {
+			if sa < sb { return .Less }
+			return .Greater
+		}
+		if sa == 0 { return .Equal }
+		let c = CmpAbsScaled(self.coeff.limbs, self.scale as I64, other.coeff.limbs, other.scale as I64)
+		if sa > 0 {
+			if c < 0 { return .Less }
+			if c > 0 { return .Greater }
+			return .Equal
+		}
+		if c < 0 { return .Greater }
+		if c > 0 { return .Less }
+		.Equal
+	}
+
+	/// Numeric equality.
+	pub fun Equals(self, other: Decimal) -> Bool {
+		self.CompareI64(other) == 0
+	}
+
+	/// Exact addition preserving the larger operand scale.
+	pub fun Add(self, other: Decimal) -> Decimal ! DecimalError {
+		let limits = DecimalLimits.Default()
+		let sa = self.scale as I64
+		let sb = other.scale as I64
+		let target = if sa > sb { sa } else { sb }
+		if !CheckScale(target, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: add scale exceeds maxScale"))
+		}
+		let da = target - sa
+		let db = target - sb
+		let fa = FastMag(self.coeff)
+		let fb = FastMag(other.coeff)
+		if let .Some(ma0) = fa {
+			if let .Some(mb0) = fb {
+				let am = AlignFastMag(ma0, da)
+				let bm = AlignFastMag(mb0, db)
+				if let .Some(ma) = am {
+					if let .Some(mb) = bm {
+						let sA = self.coeff.sign as I64
+						let sB = other.coeff.sign as I64
+						var mag: U64 = 0
+						var sign: I64 = 0
+						var overflow = false
+						if sA == sB {
+							if ma > MAX_U64 - mb {
+								overflow = true
+							} else {
+								mag = ma + mb
+								sign = if mag == 0 as U64 { 0 } else { sA }
+							}
+						} else if sA > sB {
+							if ma >= mb {
+								mag = ma - mb
+								sign = if mag == 0 as U64 { 0 } else { sA }
+							} else {
+								mag = mb - ma
+								sign = if mag == 0 as U64 { 0 } else { sB }
+							}
+						} else {
+							if mb >= ma {
+								mag = mb - ma
+								sign = if mag == 0 as U64 { 0 } else { sB }
+							} else {
+								mag = ma - mb
+								sign = if mag == 0 as U64 { 0 } else { sA }
+							}
+						}
+						if !overflow {
+							let coeff = BigInt.FromMagSign(mag, sign)
+							return .Ok(Decimal{ coeff: coeff; scale: target as I32 })
+						}
+					}
+				}
+			}
+		}
+		self.AddGeneric(other)
+	}
+
+	/// Reference generic addition (multi-limb alignment path), used for differential testing.
+	pub fun AddGeneric(self, other: Decimal) -> Decimal ! DecimalError {
+		let limits = DecimalLimits.Default()
+		let sa = self.scale as I64
+		let sb = other.scale as I64
+		let target = if sa > sb { sa } else { sb }
+		if !CheckScale(target, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: add scale exceeds maxScale"))
+		}
+		let da = target - sa
+		let db = target - sb
+		if da > 0 && !self.coeff.IsZero() && self.coeff.DigitCount() + da > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: add operand exceeds maxDigits"))
+		}
+		if db > 0 && !other.coeff.IsZero() && other.coeff.DigitCount() + db > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: add operand exceeds maxDigits"))
+		}
+		let ca = if da > 0 { self.coeff.MulPow10(da) } else { self.coeff }
+		let cb = if db > 0 { other.coeff.MulPow10(db) } else { other.coeff }
+		let res = ca.Add(cb)
+		if res.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: add result exceeds maxDigits"))
+		}
+		.Ok(Decimal{ coeff: res; scale: target as I32 })
+	}
+
+	/// Exact subtraction preserving the larger operand scale.
+	pub fun Sub(self, other: Decimal) -> Decimal ! DecimalError {
+		self.Add(other.Neg())
+	}
+
+	/// Reference generic subtraction (multi-limb alignment path), used for differential testing.
+	pub fun SubGeneric(self, other: Decimal) -> Decimal ! DecimalError {
+		self.AddGeneric(other.Neg())
+	}
+
+	/// Exact multiplication (scale adds, trailing zeros preserved).
+	pub fun Mul(self, other: Decimal) -> Decimal ! DecimalError {
+		let limits = DecimalLimits.Default()
+		let sSum = self.scale as I64 + other.scale as I64
+		if !CheckScale(sSum, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: multiply scale exceeds maxScale"))
+		}
+		let fa = FastMag(self.coeff)
+		let fb = FastMag(other.coeff)
+		if let .Some(ma) = fa {
+			if let .Some(mb) = fb {
+				if ma == 0 as U64 || mb == 0 as U64 {
+					return .Ok(Decimal{ coeff: BigInt.Zero(); scale: sSum as I32 })
+				}
+				if ma <= MAX_U64 / mb {
+					let sign = self.coeff.sign as I64 * other.coeff.sign as I64
+					let coeff = BigInt.FromMagSign(ma * mb, sign)
+					return .Ok(Decimal{ coeff: coeff; scale: sSum as I32 })
+				}
+			}
+		}
+		self.MulGeneric(other)
+	}
+
+	/// Reference generic multiplication (multi-limb schoolbook path), used for differential testing.
+	pub fun MulGeneric(self, other: Decimal) -> Decimal ! DecimalError {
+		let limits = DecimalLimits.Default()
+		let sSum = self.scale as I64 + other.scale as I64
+		if !CheckScale(sSum, limits) {
+			return .Err(DecimalError.LimitExceeded("decimal: multiply scale exceeds maxScale"))
+		}
+		if self.coeff.IsZero() || other.coeff.IsZero() {
+			return .Ok(Decimal{ coeff: BigInt.Zero(); scale: sSum as I32 })
+		}
+		let da = self.coeff.DigitCount()
+		let db = other.coeff.DigitCount()
+		if da + db > limits.maxDigits + 1 {
+			return .Err(DecimalError.LimitExceeded("decimal: multiply result exceeds maxDigits"))
+		}
+		let coeff = self.coeff.Mul(other.coeff)
+		if coeff.DigitCount() > limits.maxDigits {
+			return .Err(DecimalError.LimitExceeded("decimal: multiply result exceeds maxDigits"))
+		}
+		.Ok(Decimal{ coeff: coeff; scale: sSum as I32 })
+	}
+}
+
+fun AppendZeros(sb: StringBuilder, count: I64) {
+	var i: I64 = 0
+	for i < count {
+		sb.AppendByte(b'0' as U8)
+		i += 1
+	}
+}
+
+def Decimal: ToString {
+	/// Formats this decimal in plain (non-scientific) notation preserving its scale.
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.New()
+		if self.coeff.sign == 0 as I8 {
+			if self.scale > 0 {
+				sb.Append("0.")
+				AppendZeros(sb, self.scale as I64)
+			} else {
+				sb.Append("0")
+			}
+			return sb.Build()
+		}
+		if self.coeff.sign < 0 as I8 {
+			sb.Append("-")
+		}
+		let digits = self.coeff.Abs().ToString()
+		let dLen = digits.Len()
+		let scale = self.scale as I64
+		if scale == 0 {
+			sb.Append(digits)
+		} else if scale < 0 {
+			sb.Append(digits)
+			AppendZeros(sb, -scale)
+		} else if dLen > scale {
+			let cut = dLen - scale
+			sb.Append(String.FromBytes(digits.Bytes()[0..cut]))
+			sb.Append(".")
+			sb.Append(String.FromBytes(digits.Bytes()[cut..dLen]))
+		} else {
+			sb.Append("0.")
+			AppendZeros(sb, scale - dLen)
+			sb.Append(digits)
+		}
+		sb.Build()
+	}
+}

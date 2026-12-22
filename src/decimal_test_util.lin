@@ -1,0 +1,167 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct TestRng {
+	state: U64
+}
+
+def TestRng {
+	fun New(seed: U64) -> TestRng {
+		TestRng{ state: seed }
+	}
+
+	fun Next(var self) -> U64 {
+		var x = self.state
+		if x == 0 as U64 {
+			x = 0x9E3779B97F4A7C15 as U64
+		}
+		x = x ^ x << 13 as U64
+		x = x ^ x >> 7 as U64
+		x = x ^ x << 17 as U64
+		self.state = x
+		x
+	}
+
+	fun Mod(var self, m: U64) -> U64 {
+		self.Next() % m
+	}
+}
+
+fun UnwrapDecimal(t: ^testing.Test, r: Decimal ! DecimalError, label: String, fallback: Decimal) -> Decimal {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			fallback
+		}
+	}
+}
+
+fun UnwrapBigInt(t: ^testing.Test, r: BigInt ! DecimalError, label: String) -> BigInt {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			BigInt.Zero()
+		}
+	}
+}
+
+fun ParseDec(t: ^testing.Test, s: String) -> Decimal {
+	UnwrapDecimal(t, Decimal.Parse(s), "parse " + s, Decimal.Zero())
+}
+
+fun ExpectDecErr(t: ^testing.Test, r: Decimal ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(v) => t.Error(label + ": expected error " + kind.ToString() + " but got " + v.ToString())
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun ExpectBigIntErr(t: ^testing.Test, r: BigInt ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(v) => t.Error(label + ": expected error " + kind.ToString() + " but got " + v.ToString())
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun ExpectBigIntDivRemErr(t: ^testing.Test, r: BigIntDivRem ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Error(label + ": expected error " + kind.ToString())
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun ExpectDecimalDivRemErr(t: ^testing.Test, r: DecimalDivRem ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Error(label + ": expected error " + kind.ToString())
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun UnwrapString(t: ^testing.Test, r: String ! DecimalError, label: String) -> String {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			""
+		}
+	}
+}
+
+fun ExpectStringErr(t: ^testing.Test, r: String ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(v) => t.Error(label + ": expected error " + kind.ToString() + " but got " + v)
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun ParseInt(t: ^testing.Test, s: String) -> BigInt {
+	UnwrapBigInt(t, BigInt.Parse(s), "parse int " + s)
+}
+
+fun PrivCmp(a: Decimal, b: Decimal) -> I64 {
+	a.CompareI64(b)
+}
+
+fun UnwrapDecI64(t: ^testing.Test, r: I64 ! DecimalError, label: String) -> I64 {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(label + ": " + e.ToString())
+			0
+		}
+	}
+}
+
+fun UnwrapBigIntI64(t: ^testing.Test, r: I64 ! DecimalError, label: String) -> I64 {
+	UnwrapDecI64(t, r, label)
+}
+
+fun ExpectDecI64Err(t: ^testing.Test, r: I64 ! DecimalError, kind: DecimalErrorKind, label: String) {
+	match r {
+		.Ok(v) => t.Error(label + ": expected error but got " + v.ToString())
+		.Err(e) => t.Equal(e.kind, kind, label)
+	}
+}
+
+fun PrivCmpGeneric(a: Decimal, b: Decimal) -> I64 {
+	let o = a.CmpGeneric(b)
+	match o {
+		.Less => -1
+		.Equal => 0
+		.Greater => 1
+	}
+}
+
+fun RandomBigInt(var rng: TestRng, category: I64, sign: I64) -> BigInt {
+	let s = if sign < 0 { -1 as I8 } else { 1 as I8 }
+	if category == 0 {
+		let mag = (rng.Mod(999999998 as U64) + 1 as U64) as U32
+		let limbs: List[U32] = [mag]
+		return BigInt{ sign: s; limbs: limbs }
+	}
+	if category == 1 {
+		let top = (rng.Mod(999999998 as U64) + 1 as U64) as U32
+		let low = rng.Mod(1000000000 as U64) as U32
+		let limbs: List[U32] = [low, top]
+		return BigInt{ sign: s; limbs: limbs }
+	}
+	let top = (rng.Mod(998 as U64) + 1 as U64) as U32
+	let mid = rng.Mod(1000000000 as U64) as U32
+	let low = rng.Mod(1000000000 as U64) as U32
+	let limbs: List[U32] = [low, mid, top]
+	BigInt{ sign: s; limbs: limbs }
+}
+
+fun MakeDigitString(var rng: TestRng, n: I64, minDigit: U64) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < n {
+		let d = b'0' as U64 + minDigit + rng.Mod(10 as U64 - minDigit)
+		sb.AppendByte(d as U8)
+		i += 1
+	}
+	sb.Build()
+}
