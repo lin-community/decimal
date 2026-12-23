@@ -670,3 +670,107 @@ fun TestStressLedger100kConservation(t: ^testing.Test) {
 	t.Assert(finalTotal.Equals(initialTotal), "100k ledger total balances conserved exactly")
 	t.Assert(accounts[0].CompareI64(opening) > 0, "fee account received fees")
 }
+
+@Test
+fun TestDiffU128LimbMulAndDivMod1e18VsU64Ref(t: ^testing.Test) {
+	// Exact boundary checks for branch-free LimbDivMod1e18 across [0, U128.MAX].
+	let d18 = 1000000000000000000u128
+	let edgeVals: Slice[U128] = [0u128, 1u128, d18 - 1u128, d18, d18 + 1u128, d18 * 2u128 - 1u128, d18 * 2u128, U128.FromParts(0xFFFFFFFFFFFFFFFF as U64, 0 as U64), U128.FromParts(0 as U64, 1 as U64), d18 * 300u128 * d18, d18 * 340u128 * d18, U128.MAX - d18, U128.MAX - 1u128, U128.MAX]
+	var ei: I64 = 0
+	for ei < edgeVals.Len() {
+		let x = edgeVals[ei]
+		let got = LimbDivMod1e18(x)
+		t.Assert(got.q == x / d18, "DivMod1e18 edge q " + ei.ToString())
+		t.Assert(got.r as U128 == x % d18, "DivMod1e18 edge r " + ei.ToString())
+		ei += 1
+	}
+	var rng = TestRng.New(0x128D1F01 as U64)
+	var ri: I64 = 0
+	for ri < 200 {
+		let x = U128.FromParts(rng.Next(), rng.Next())
+		let got = LimbDivMod1e18(x)
+		t.Assert(got.q == x / d18, "DivMod1e18 rand q " + ri.ToString())
+		t.Assert(got.r as U128 == x % d18, "DivMod1e18 rand r " + ri.ToString())
+		ri += 1
+	}
+
+	// Deterministic edge-case matrix for LimbMulInto (U128 Comba) vs U64 schoolbook.
+	let edgeLens: Slice[I64] = [0, 1, 2, 3, 4, 5, 1, 31, 32]
+	var mi: I64 = 0
+	for mi < edgeLens.Len() {
+		let al = edgeLens[mi]
+		let bl = edgeLens[(mi + 3) % edgeLens.Len()]
+		let a = AllMaxLimbs(al)
+		let b = AllMaxLimbs(bl)
+		let got = LimbAllocZeros(al + bl)
+		let want = LimbAllocZeros(al + bl)
+		LimbMulInto(a, b, got)
+		RefLimbMulIntoU64(a, b, want)
+		AssertLimbsEqual(t, got, want, "edge all-9s mul " + al.ToString() + "x" + bl.ToString())
+		mi += 1
+	}
+
+	// Exercises the batch == 300 carry-flush path (>600 limbs = >5400 decimal digits).
+	let bigA = AllMaxLimbs(610)
+	let bigB = AllMaxLimbs(610)
+	let bigGot = LimbAllocZeros(1220)
+	let bigWant = LimbAllocZeros(1220)
+	LimbMulInto(bigA, bigB, bigGot)
+	RefLimbMulIntoU64(bigA, bigB, bigWant)
+	AssertLimbsEqual(t, bigGot, bigWant, "batch flush all-9s 610x610")
+
+	// 250 randomized differential multiplication cases across odd/even/asymmetric limb counts.
+	var i: I64 = 0
+	for i < 250 {
+		let al = 1 + rng.Mod(45 as U64) as I64
+		let bl = 1 + rng.Mod(45 as U64) as I64
+		let a = RandomLimbs(var rng, al, true)
+		let b = RandomLimbs(var rng, bl, true)
+		let got = LimbAllocZeros(al + bl)
+		let want = LimbAllocZeros(al + bl)
+		LimbMulInto(a, b, got)
+		RefLimbMulIntoU64(a, b, want)
+		AssertLimbsEqual(t, got, want, "rand u128 mul case " + i.ToString())
+		i += 1
+	}
+}
+
+@Test
+fun TestDiffU128LimbDivVsU64Ref(t: ^testing.Test) {
+	var rng = TestRng.New(0x128D1F02 as U64)
+	// Edge cases: all-9s dividends/divisors across odd/even sizes and Knuth add-back triggers.
+	let edgeU: Slice[I64] = [2, 3, 4, 5, 6, 12, 33]
+	let edgeV: Slice[I64] = [1, 2, 3, 4, 5, 7, 17]
+	var ei: I64 = 0
+	for ei < edgeU.Len() {
+		let u = AllMaxLimbs(edgeU[ei])
+		let v = AllMaxLimbs(edgeV[ei])
+		let got = LimbDivModAbs(u, v)
+		let want = RefLimbDivModAbsU64(u, v)
+		AssertLimbsEqual(t, got.q, want.q, "edge div q " + ei.ToString())
+		AssertLimbsEqual(t, got.r, want.r, "edge div r " + ei.ToString())
+		ei += 1
+	}
+
+	// Explicit Knuth Algorithm D add-back case with normalized high divisor limb.
+	let abU: List[U32] = [0 as U32, 0 as U32, 999999998 as U32, 500000000 as U32]
+	let abV: List[U32] = [999999999 as U32, 500000000 as U32]
+	let abGot = LimbDivModAbs(abU, abV)
+	let abWant = RefLimbDivModAbsU64(abU, abV)
+	AssertLimbsEqual(t, abGot.q, abWant.q, "add-back q")
+	AssertLimbsEqual(t, abGot.r, abWant.r, "add-back r")
+
+	// 250 randomized differential division cases covering odd/even limb counts and vl >= 2.
+	var i: I64 = 0
+	for i < 250 {
+		let vl = 1 + rng.Mod(28 as U64) as I64
+		let ul = vl + rng.Mod(32 as U64) as I64
+		let u = RandomLimbs(var rng, ul, false)
+		let v = RandomLimbs(var rng, vl, false)
+		let got = LimbDivModAbs(u, v)
+		let want = RefLimbDivModAbsU64(u, v)
+		AssertLimbsEqual(t, got.q, want.q, "rand u128 div q case " + i.ToString())
+		AssertLimbsEqual(t, got.r, want.r, "rand u128 div r case " + i.ToString())
+		i += 1
+	}
+}

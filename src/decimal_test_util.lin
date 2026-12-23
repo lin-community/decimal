@@ -165,3 +165,183 @@ fun MakeDigitString(var rng: TestRng, n: I64, minDigit: U64) -> String {
 	}
 	sb.Build()
 }
+
+/// Pre-0.2.0 `U64` schoolbook limb multiply reference implementation for differential testing.
+fun RefLimbMulIntoU64(a: List[U32], b: List[U32], out: List[U32]) {
+	let al = a.Len()
+	let bl = b.Len()
+	let total = al + bl
+	var z: I64 = 0
+	for z < total {
+		out.Set(z, 0 as U32)
+		z += 1
+	}
+	var i: I64 = 0
+	for i < al {
+		let ai = a[i] as U64
+		var carry: U64 = 0
+		var j: I64 = 0
+		for j < bl {
+			let t = out[i + j] as U64 + ai * b[j] as U64 + carry
+			out.Set(i + j, (t % LIMB_BASE) as U32)
+			carry = t / LIMB_BASE
+			j += 1
+		}
+		var pos = i + bl
+		for carry != 0 && pos < total {
+			let t = out[pos] as U64 + carry
+			out.Set(pos, (t % LIMB_BASE) as U32)
+			carry = t / LIMB_BASE
+			pos += 1
+		}
+		i += 1
+	}
+}
+
+/// Pre-0.2.0 `U64` Knuth Algorithm D core reference implementation for differential testing.
+fun RefLimbDivKnuthCoreU64(u: List[U32], v: List[U32], q: List[U32]) {
+	let n = v.Len()
+	let m = u.Len() - n - 1
+	let vn1 = v[n - 1] as U64
+	let vn2 = v[n - 2] as U64
+	var j = m
+	for j >= 0 {
+		let un = u[j + n] as U64
+		let un1 = u[j + n - 1] as U64
+		let num = un * LIMB_BASE + un1
+		var qhat = num / vn1
+		var rhat = num % vn1
+		let un2 = u[j + n - 2] as U64
+		for qhat >= LIMB_BASE || qhat * vn2 > LIMB_BASE * rhat + un2 {
+			qhat -= 1
+			rhat += vn1
+			if rhat >= LIMB_BASE { break }
+		}
+		var borrow: U64 = 0
+		var carry: U64 = 0
+		var i: I64 = 0
+		for i < n {
+			let p = qhat * v[i] as U64 + carry
+			carry = p / LIMB_BASE
+			let pl = p % LIMB_BASE
+			let sub = pl + borrow
+			let ui = u[j + i] as U64
+			if ui >= sub {
+				u.Set(j + i, (ui - sub) as U32)
+				borrow = 0
+			} else {
+				u.Set(j + i, (ui + LIMB_BASE - sub) as U32)
+				borrow = 1
+			}
+			i += 1
+		}
+		let subTop = carry + borrow
+		let top = u[j + n] as U64
+		if top >= subTop {
+			u.Set(j + n, (top - subTop) as U32)
+			q.Set(j, qhat as U32)
+		} else {
+			qhat -= 1
+			q.Set(j, qhat as U32)
+			u.Set(j + n, (top + LIMB_BASE - subTop) as U32)
+			var addCarry: U64 = 0
+			i = 0
+			for i < n {
+				let s = u[j + i] as U64 + v[i] as U64 + addCarry
+				if s >= LIMB_BASE {
+					u.Set(j + i, (s - LIMB_BASE) as U32)
+					addCarry = 1
+				} else {
+					u.Set(j + i, s as U32)
+					addCarry = 0
+				}
+				i += 1
+			}
+			u.Set(j + n, ((u[j + n] as U64 + addCarry) % LIMB_BASE) as U32)
+		}
+		j -= 1
+	}
+}
+
+/// Pre-0.2.0 `U64` magnitude divmod reference implementation for differential testing.
+fun RefLimbDivModAbsU64(u: List[U32], v: List[U32]) -> LimbDivModResult {
+	let cmp = LimbCmp(u, v)
+	if cmp < 0 {
+		let r = List[U32].WithCapacity(u.Len())
+		var k: I64 = 0
+		for k < u.Len() {
+			r.Push(u[k])
+			k += 1
+		}
+		return LimbDivModResult{ q: List[U32].New(); r: r }
+	}
+	if cmp == 0 {
+		let q: List[U32] = [1 as U32]
+		return LimbDivModResult{ q: q; r: List[U32].New() }
+	}
+	let ul = u.Len()
+	let vl = v.Len()
+	if vl == 1 {
+		var q = LimbAllocZeros(ul)
+		let rem = LimbDivSmallInto(u, v[0], q)
+		LimbTrim(var q)
+		let r = List[U32].New()
+		if rem != 0 as U32 {
+			r.Push(rem)
+		}
+		return LimbDivModResult{ q: q; r: r }
+	}
+	let d = (LIMB_BASE / (v[vl - 1] as U64 + 1)) as U32
+	let uScaled = LimbAllocZeros(ul + 1)
+	LimbMulSmallInto(u, d, uScaled)
+	var vScaled = LimbAllocZeros(vl + 1)
+	LimbMulSmallInto(v, d, vScaled)
+	LimbTrim(var vScaled)
+	let m = ul - vl
+	var q = LimbAllocZeros(m + 1)
+	RefLimbDivKnuthCoreU64(uScaled, vScaled, q)
+	LimbTrim(var q)
+	let remRaw = LimbAllocZeros(vl)
+	LimbCopyInto(uScaled, remRaw, vl)
+	var remOut = LimbAllocZeros(vl)
+	_ = LimbDivSmallInto(remRaw, d, remOut)
+	LimbTrim(var remOut)
+	LimbDivModResult{ q: q; r: remOut }
+}
+
+fun RandomLimbs(var rng: TestRng, len: I64, allowZeroTop: Bool) -> List[U32] {
+	let out = List[U32].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		var v = rng.Mod(LIMB_BASE) as U32
+		if i == len - 1 && !allowZeroTop && v == 0 as U32 {
+			v = 1 as U32 + rng.Mod(LIMB_BASE - 1 as U64) as U32
+		}
+		out.Push(v)
+		i += 1
+	}
+	out
+}
+
+fun AllMaxLimbs(len: I64) -> List[U32] {
+	let out = List[U32].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push(999999999 as U32)
+		i += 1
+	}
+	out
+}
+
+fun AssertLimbsEqual(t: ^testing.Test, got: List[U32], want: List[U32], label: String) {
+	t.Equal(got.Len(), want.Len(), label + " len")
+	if got.Len() != want.Len() { return }
+	var i: I64 = 0
+	for i < got.Len() {
+		if got[i] != want[i] {
+			t.Error(label + " mismatch at limb " + i.ToString() + ": got=" + got[i].ToString() + " want=" + want[i].ToString())
+			return
+		}
+		i += 1
+	}
+}

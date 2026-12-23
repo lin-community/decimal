@@ -5,6 +5,8 @@
 
 /// Base of the limb radix as `U64` (`10^9`).
 pub const LIMB_BASE: U64 = 1000000000 as U64
+/// Base of the squared super-limb radix as `U64` (`10^18`).
+const LIMB_BASE2: U64 = 1000000000000000000 as U64
 /// Base of the limb radix as `U32` (`10^9`).
 pub const LIMB_BASE_U32: U32 = 1000000000 as U32
 /// Number of decimal digits per limb.
@@ -125,37 +127,117 @@ pub fun LimbSubInto(a: List[U32], b: List[U32], out: List[U32]) {
 	}
 }
 
-/// Writes `out = a * b` using schoolbook limb multiplication.
+struct LimbDivMod1e18Result {
+	q: U128
+	r: U64
+}
+
+/// Exact division and remainder of a `U128` value by `10^18` without 128-bit division loops.
+/// Uses the exact reciprocal `m = ceil(2^151 / 5^18) = 0x24e4bba3a4875741cebfcc8b9891`
+/// with native `U128` multiplies (x86_64 `MUL` / ARM64 `UMULH`).
+@NoGC
+fun LimbDivMod1e18(x: U128) -> LimbDivMod1e18Result {
+	let xLo = x.Low()
+	let xHi = x.High()
+	let yLo = xLo >> 18 as U64 | xHi << 46 as U64
+	let yHi = xHi >> 18 as U64
+	let mLo: U64 = 0x5741CEBFCC8B9891 as U64
+	let mHi: U64 = 0x000024E4BBA3A487 as U64
+	let p00 = yLo as U128 * mLo as U128
+	let p01 = yLo as U128 * mHi as U128
+	let p10 = yHi as U128 * mLo as U128
+	let p11 = yHi as U128 * mHi as U128
+	let w1 = p00.High() as U128 + p01.Low() as U128 + p10.Low() as U128
+	let hi = p11 + p01.High() as U128 + p10.High() as U128 + w1.High() as U128
+	let qLo = hi.Low() >> 23 as U64 | hi.High() << 41 as U64
+	let qHi = hi.High() >> 23 as U64
+	let r = xLo - qLo * LIMB_BASE2
+	LimbDivMod1e18Result{ q: U128.FromParts(qLo, qHi); r: r }
+}
+
+/// Writes `out = a * b` using Comba column-major `U128` base-10^18 super-limb multiplication.
+/// Uses native `U128` multiplies (x86_64 `MUL` / ARM64 `UMULH`) with zero divisions in the
+/// inner loop and flushes carries every 300 products so `U128` cannot overflow at any size.
 /// `out` must have at least `a.Len() + b.Len()` pre-allocated limbs.
 @NoGC
 pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 	let al = a.Len()
 	let bl = b.Len()
 	let total = al + bl
-	var z: I64 = 0
-	for z < total {
-		out.Set(z, 0 as U32)
-		z += 1
+	if al == 0 || bl == 0 {
+		var z: I64 = 0
+		for z < total {
+			out.Set(z, 0 as U32)
+			z += 1
+		}
+		return
 	}
-	var i: I64 = 0
-	for i < al {
-		let ai = a[i] as U64
-		var carry: U64 = 0
-		var j: I64 = 0
-		for j < bl {
-			let t = out[i + j] as U64 + ai * b[j] as U64 + carry
-			out.Set(i + j, (t % LIMB_BASE) as U32)
-			carry = t / LIMB_BASE
-			j += 1
+	let sa = (al + 1) / 2
+	let sb = (bl + 1) / 2
+	let fullA = al / 2
+	let fullB = bl / 2
+	let oddA = al & 1 != 0
+	let oddB = bl & 1 != 0
+	var carry: U128 = 0u128
+	var k: I64 = 0
+	for k * 2 < total {
+		var pStart = if k >= sb { k - sb + 1 } else { 0 }
+		var pEnd = if k < sa { k } else { sa - 1 }
+		var loAcc = carry
+		var hiCarry: U128 = 0u128
+		// Peel odd tail elements outside the hot loop so inner reads are unconditional pairs.
+		if oddB && pStart <= pEnd && k - pStart == fullB {
+			let pa = if pStart < fullA { a[pStart * 2] as U64 + a[pStart * 2 + 1] as U64 * LIMB_BASE } else { a[pStart * 2] as U64 }
+			let pb = b[fullB * 2] as U64
+			loAcc = loAcc + pa as U128 * pb as U128
+			pStart += 1
 		}
-		var pos = i + bl
-		for carry != 0 && pos < total {
-			let t = out[pos] as U64 + carry
-			out.Set(pos, (t % LIMB_BASE) as U32)
-			carry = t / LIMB_BASE
-			pos += 1
+		if oddA && pStart <= pEnd && pEnd == fullA {
+			let pa = a[fullA * 2] as U64
+			let qb = k - pEnd
+			let pb = if qb < fullB { b[qb * 2] as U64 + b[qb * 2 + 1] as U64 * LIMB_BASE } else { b[qb * 2] as U64 }
+			loAcc = loAcc + pa as U128 * pb as U128
+			pEnd -= 1
 		}
-		i += 1
+		var ai = pStart * 2
+		var bi = (k - pStart) * 2
+		var p = pStart
+		if pEnd - pStart < 300 {
+			for p <= pEnd {
+				let pa = a[ai] as U64 + a[ai + 1] as U64 * LIMB_BASE
+				let pb = b[bi] as U64 + b[bi + 1] as U64 * LIMB_BASE
+				loAcc = loAcc + pa as U128 * pb as U128
+				ai += 2
+				bi -= 2
+				p += 1
+			}
+		} else {
+			var batch: I64 = 0
+			for p <= pEnd {
+				let pa = a[ai] as U64 + a[ai + 1] as U64 * LIMB_BASE
+				let pb = b[bi] as U64 + b[bi + 1] as U64 * LIMB_BASE
+				loAcc = loAcc + pa as U128 * pb as U128
+				batch += 1
+				if batch == 300 {
+					let sp = LimbDivMod1e18(loAcc)
+					hiCarry = hiCarry + sp.q
+					loAcc = sp.r as U128
+					batch = 0
+				}
+				ai += 2
+				bi -= 2
+				p += 1
+			}
+		}
+		let spEnd = LimbDivMod1e18(loAcc)
+		carry = hiCarry + spEnd.q
+		let outSuper = spEnd.r
+		let idx = k * 2
+		out.Set(idx, (outSuper % LIMB_BASE) as U32)
+		if idx + 1 < total {
+			out.Set(idx + 1, (outSuper / LIMB_BASE) as U32)
+		}
+		k += 1
 	}
 }
 
@@ -267,13 +349,33 @@ pub fun LimbDivKnuthCore(u: List[U32], v: List[U32], q: List[U32]) {
 			rhat += vn1
 			if rhat >= LIMB_BASE { break }
 		}
-		// Multiply and subtract qhat * v from u[j .. j+n].
+		// Multiply and subtract qhat * v from u[j .. j+n] using paired U128 base-10^18 steps.
+		let qhat128 = qhat as U128
 		var borrow: U64 = 0
-		var carry: U64 = 0
+		var carry: U128 = 0u128
 		var i: I64 = 0
-		for i < n {
-			let p = qhat * v[i] as U64 + carry
-			carry = p / LIMB_BASE
+		for i + 1 < n {
+			let vp = v[i] as U64 + v[i + 1] as U64 * LIMB_BASE
+			let p = qhat128 * vp as U128 + carry
+			let sp = LimbDivMod1e18(p)
+			carry = sp.q
+			let sub = sp.r + borrow
+			let up = u[j + i] as U64 + u[j + i + 1] as U64 * LIMB_BASE
+			var diff: U64 = 0
+			if up >= sub {
+				diff = up - sub
+				borrow = 0
+			} else {
+				diff = up + LIMB_BASE2 - sub
+				borrow = 1
+			}
+			u.Set(j + i, (diff % LIMB_BASE) as U32)
+			u.Set(j + i + 1, (diff / LIMB_BASE) as U32)
+			i += 2
+		}
+		if i < n {
+			let p = qhat * v[i] as U64 + carry.Low()
+			let cOut = p / LIMB_BASE
 			let pl = p % LIMB_BASE
 			let sub = pl + borrow
 			let ui = u[j + i] as U64
@@ -284,9 +386,9 @@ pub fun LimbDivKnuthCore(u: List[U32], v: List[U32], q: List[U32]) {
 				u.Set(j + i, (ui + LIMB_BASE - sub) as U32)
 				borrow = 1
 			}
-			i += 1
+			carry = cOut as U128
 		}
-		let subTop = carry + borrow
+		let subTop = carry.Low() + borrow
 		let top = u[j + n] as U64
 		if top >= subTop {
 			u.Set(j + n, (top - subTop) as U32)
