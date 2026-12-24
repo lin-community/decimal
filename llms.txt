@@ -1,0 +1,137 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src`
+Arbitrary-precision signed integers backed by little-endian Base-10^9 `U32` limbs.
+- `pub struct BigInt { pub sign: I8 pub limbs: List[U32] }` — Arbitrary-precision signed integer.
+- `pub struct BigIntDivRem { pub q: BigInt pub r: BigInt }` — Quotient and remainder pair returned by `BigInt.DivRem`.
+- `pub struct BigIntSmallDivRem { pub q: BigInt pub r: U32 }` — Quotient and small remainder pair returned by `BigInt.DivRemSmall`.
+- `pub fun BigInt.Zero() -> BigInt` — Returns zero.
+- `pub fun BigInt.One() -> BigInt` — Returns one.
+- `pub fun BigInt.FromU64(v: U64) -> BigInt` — Builds a `BigInt` from an unsigned 64-bit integer.
+- `pub fun BigInt.FromI64(v: I64) -> BigInt` — Builds a `BigInt` from a signed 64-bit integer (including `I64.MIN`).
+- `pub fun BigInt.FromMagSign(mag: U64, sign: I64) -> BigInt` — Builds a normalized `BigInt` from a `U64` magnitude and a sign in `{-1, 0, 1}`.
+- `pub fun BigInt.IsZero(self) -> Bool` — Returns `true` when this value is zero.
+- `pub fun BigInt.Abs(self) -> BigInt` — Returns the absolute value.
+- `pub fun BigInt.Neg(self) -> BigInt` — Returns the arithmetic negation.
+- `pub fun BigInt.DigitCount(self) -> I64` — Returns the number of decimal digits in the magnitude (`0` for zero).
+- `pub fun BigInt.CompareI64(self, other: BigInt) -> I64` — Compares two big integers, returning `-1`, `0`, or `1`.
+- `pub fun BigInt.Cmp(self, other: BigInt) -> Ordering` — Compares two big integers using `core.Ordering`.
+- `pub fun BigInt.Equals(self, other: BigInt) -> Bool` — Returns `true` when `self == other`.
+- `pub fun BigInt.Add(self, other: BigInt) -> BigInt` — Adds two big integers.
+- `pub fun BigInt.Sub(self, other: BigInt) -> BigInt` — Subtracts `other` from `self`.
+- `pub fun BigInt.Mul(self, other: BigInt) -> BigInt` — Multiplies two big integers.
+- `pub fun BigInt.MulPow10(self, k: I64) -> BigInt` — Multiplies by `10^k` for `k >= 0`.
+- `pub fun BigInt.Pow10(k: I64) -> BigInt` — Builds `10^k` for `k >= 0`.
+- `pub fun BigInt.DivSmall(self, d: U32) -> BigInt` — Divides by a positive small limb `0 < d < 10^9`, returning the truncated quotient.
+- `pub fun BigInt.DivRemSmall(self, d: U32) -> BigIntSmallDivRem` — Divides by a small limb `0 < d <= 10^9`, returning the quotient and `U32` remainder.
+- `pub fun BigInt.DivRem(self, other: BigInt) -> Result[BigIntDivRem,DecimalError]` — Divides with truncation toward zero, returning quotient and remainder.
+- `pub fun BigInt.Div(self, other: BigInt) -> Result[BigInt,DecimalError]` — Truncating integer division.
+- `pub fun BigInt.Rem(self, other: BigInt) -> Result[BigInt,DecimalError]` — Truncating integer remainder (sign follows the dividend).
+- `pub fun BigInt.Pow(self, exp: I64) -> Result[BigInt,DecimalError]` — Raises this integer to a non-negative integer power using default limits.
+- `pub fun BigInt.PowWith(self, exp: I64, limits: DecimalLimits) -> Result[BigInt,DecimalError]` — Raises this integer to a non-negative integer power under explicit resource limits.
+- `pub fun BigInt.Gcd(self, other: BigInt) -> BigInt` — Computes the non-negative greatest common divisor.
+- `pub fun BigInt.SqrtFloor(self) -> BigInt` — Returns `floor(sqrt(self))` for non-negative values (returns zero for negative input).
+- `pub fun BigInt.Parse(s: String) -> Result[BigInt,DecimalError]` — Parses a base-10 integer with optional leading `+`/`-` under default limits.
+- `pub fun BigInt.ParseWith(s: String, limits: DecimalLimits) -> Result[BigInt,DecimalError]` — Parses a base-10 integer with optional leading `+`/`-` under explicit limits.
+- `pub fun BigInt.ToU64Checked(self) -> Result[U64,DecimalError]` — Converts the magnitude to `U64`, returning `.Overflow` when it does not fit.
+- `pub fun BigInt.ToI64Checked(self) -> Result[I64,DecimalError]` — Converts to `I64`, returning `.Overflow` outside `[I64.MIN, I64.MAX]`.
+- `pub fun BigInt.ToString(self) -> String` — Formats this integer in canonical base-10 notation.
+- `pub struct Decimal { pub coeff: BigInt pub scale: I32 }` — Decimal value `coeff * 10^-scale`.
+- `pub struct DecimalDivRem { pub q: Decimal pub r: Decimal }` — Quotient and remainder pair returned by `Decimal.DivRem`.
+- `pub fun Decimal.Zero() -> Decimal` — Returns `0` (`scale = 0`).
+- `pub fun Decimal.One() -> Decimal` — Returns `1` (`scale = 0`).
+- `pub fun Decimal.FromI64(v: I64) -> Decimal` — Builds an exact integer decimal from `I64`.
+- `pub fun Decimal.FromMantissaScale(coeff: BigInt, scale: I32) -> Decimal` — Builds a decimal directly from a coefficient and scale.
+- `pub fun Decimal.FromBigIntScale(coeff: BigInt, scale: I64) -> Decimal` — Builds a decimal from a `BigInt` coefficient and `I64` scale.
+- `pub fun Decimal.Parse(s: String) -> Result[Decimal,DecimalError]` — Parses decimal text using default limits (`DecimalLimits.Default()`).
+- `pub fun Decimal.ParseWith(s: String, limits: DecimalLimits) -> Result[Decimal,DecimalError]` — Parses decimal text under explicit resource limits.
+- `pub fun Decimal.IsZero(self) -> Bool` — Returns `true` when the coefficient is zero.
+- `pub fun Decimal.Abs(self) -> Decimal` — Returns the absolute value.
+- `pub fun Decimal.Neg(self) -> Decimal` — Returns the arithmetic negation.
+- `pub fun Decimal.Cmp(self, other: Decimal) -> Ordering` — Compares two decimals numerically, returning `Ordering`.
+- `pub fun Decimal.CompareI64(self, other: Decimal) -> I64` — Compares two decimals numerically, returning `-1`, `0`, or `1` (fast path + generic fallback).
+- `pub fun Decimal.CmpGeneric(self, other: Decimal) -> Ordering` — Reference generic comparison (multi-limb decimal digit path), used for differential testing.
+- `pub fun Decimal.Equals(self, other: Decimal) -> Bool` — Numeric equality.
+- `pub fun Decimal.Add(self, other: Decimal) -> Result[Decimal,DecimalError]` — Exact addition preserving the larger operand scale.
+- `pub fun Decimal.AddGeneric(self, other: Decimal) -> Result[Decimal,DecimalError]` — Reference generic addition (multi-limb alignment path), used for differential testing.
+- `pub fun Decimal.Sub(self, other: Decimal) -> Result[Decimal,DecimalError]` — Exact subtraction preserving the larger operand scale.
+- `pub fun Decimal.SubGeneric(self, other: Decimal) -> Result[Decimal,DecimalError]` — Reference generic subtraction (multi-limb alignment path), used for differential testing.
+- `pub fun Decimal.Mul(self, other: Decimal) -> Result[Decimal,DecimalError]` — Exact multiplication (scale adds, trailing zeros preserved).
+- `pub fun Decimal.MulGeneric(self, other: Decimal) -> Result[Decimal,DecimalError]` — Reference generic multiplication (multi-limb schoolbook path), used for differential testing.
+- `pub fun Decimal.ToString(self) -> String` — Formats this decimal in plain (non-scientific) notation preserving its scale.
+- `pub fun Decimal.Div(self, other: Decimal) -> Result[Decimal,DecimalError]` — Division using the default context (28 significant digits, `HalfEven`).
+- `pub fun Decimal.DivWith(self, other: Decimal, ctx: DecimalContext) -> Result[Decimal,DecimalError]` — Division rounded to `ctx.precision` significant digits using `ctx.rounding`.
+- `pub fun Decimal.DivRem(self, other: Decimal) -> Result[DecimalDivRem,DecimalError]` — Exact truncating division and remainder (`self == q * other + r`, `|r| < |other|`).
+- `pub fun Decimal.Rem(self, other: Decimal) -> Result[Decimal,DecimalError]` — Remainder of truncating division (sign follows the dividend).
+- `pub fun Decimal.Pow(self, exp: I64) -> Result[Decimal,DecimalError]` — Raises to an integer power using the default context and limits.
+- `pub fun Decimal.PowWith(self, exp: I64, ctx: DecimalContext) -> Result[Decimal,DecimalError]` — Raises to an integer power under an explicit context; negative exponents use reciprocal division.
+- `pub fun Decimal.Sqrt(self) -> Result[Decimal,DecimalError]` — Square root using the default context (28 significant digits, `HalfEven`).
+- `pub fun Decimal.SqrtWith(self, ctx: DecimalContext) -> Result[Decimal,DecimalError]` — Square root rounded to `ctx.precision` significant digits using `ctx.rounding`.
+- `pub fun Decimal.Round(self, targetScale: I64) -> Result[Decimal,DecimalError]` — Rounds to `targetScale` decimal places using the default rounding (`HalfEven`).
+- `pub fun Decimal.RoundWith(self, targetScale: I64, mode: RoundingMode) -> Result[Decimal,DecimalError]` — Rounds to `targetScale` decimal places using explicit `mode`.
+- `pub fun Decimal.Quantize(self, targetScale: I64) -> Result[Decimal,DecimalError]` — Rounds to `targetScale` decimal places (alias of `Round` with default rounding).
+- `pub fun Decimal.QuantizeWith(self, targetScale: I64, mode: RoundingMode) -> Result[Decimal,DecimalError]` — Rounds to `targetScale` decimal places with explicit rounding mode.
+- `pub fun Decimal.Normalize(self) -> Decimal` — Removes trailing fractional zeros (and normalizes zero to `scale = 0`).
+- `pub fun Decimal.ToFixed(self, fractionDigits: I64) -> Result[String,DecimalError]` — Formats with exactly `fractionDigits` digits after the decimal point using `HalfEven`.
+- `pub fun Decimal.ToFixedWith(self, fractionDigits: I64, mode: RoundingMode) -> Result[String,DecimalError]` — Formats with exactly `fractionDigits` fractional digits using explicit `mode`.
+- `pub fun Decimal.ToI64Checked(self) -> Result[I64,DecimalError]` — Converts to `I64` only when the value is an exact integer in `[I64.MIN, I64.MAX]`.
+- `pub fun Decimal.ToF64(self) -> F64` — Converts to the nearest IEEE-754 `F64` (may be infinite for very large magnitudes).
+- `pub enum DecimalErrorKind { InvalidSyntax DivisionByZero Overflow LimitExceeded InvalidScale }` — Classification of arbitrary-precision integer and decimal failures.
+- `pub fun DecimalErrorKind.ToString(self) -> String` — Returns the canonical lowercase name of this error kind.
+- `pub struct DecimalError { pub kind: DecimalErrorKind pub message: String }` — Structured error carrying a machine-matchable `kind` and a human-readable `message`.
+- `pub fun DecimalError.New(kind: DecimalErrorKind, message: String) -> DecimalError` — Creates a new error with `kind` and `message`.
+- `pub fun DecimalError.InvalidSyntax(message: String) -> DecimalError` — Creates an `.InvalidSyntax` error.
+- `pub fun DecimalError.DivisionByZero(message: String) -> DecimalError` — Creates a `.DivisionByZero` error.
+- `pub fun DecimalError.Overflow(message: String) -> DecimalError` — Creates an `.Overflow` error.
+- `pub fun DecimalError.LimitExceeded(message: String) -> DecimalError` — Creates a `.LimitExceeded` error.
+- `pub fun DecimalError.InvalidScale(message: String) -> DecimalError` — Creates an `.InvalidScale` error.
+- `pub fun DecimalError.ToString(self) -> String` — Formats this error as `message`, or as the kind name when `message` is empty.
+- `pub const LIMB_BASE: U64` — Base of the limb radix as `U64` (`10^9`).
+- `pub const LIMB_BASE_U32: U32` — Base of the limb radix as `U32` (`10^9`).
+- `pub const LIMB_DIGITS: I64` — Number of decimal digits per limb.
+- `pub const POW10_U64: Slice[U64]` — Powers of ten `10^0 .. 10^18` used by decimal digit extraction and fast rounding.
+- `pub const MAX_U64: U64` — Maximum `U64` value.
+- `pub fun LimbAllocZeros(n: I64) -> List[U32]` — Allocates a `List[U32]` filled with `n` zero limbs (non-`@NoGC` allocation helper).
+- `pub fun LimbCopyInto(src: List[U32], dst: List[U32], count: I64)` — Copies `count` limbs from `src` into `dst` starting at index 0.
+- `pub fun LimbTrim(var a: List[U32])` — Removes high-order zero limbs from `a` in place.
+- `pub fun LimbCmp(a: List[U32], b: List[U32]) -> I64` — Compares magnitudes `a` and `b`; returns `-1`, `0`, or `1`.
+- `pub fun LimbAddInto(a: List[U32], b: List[U32], out: List[U32])` — Writes `out = a + b` for non-negative magnitudes.
+- `pub fun LimbSubInto(a: List[U32], b: List[U32], out: List[U32])` — Writes `out = a - b` for magnitudes with `a >= b`.
+- `pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32])` — Writes `out = a * b` using Comba column-major `U128` base-10^18 super-limb multiplication.
+- `pub fun LimbMulSmallInto(a: List[U32], m: U32, out: List[U32])` — Writes `out = a * m` where `m < 10^9`.
+- `pub fun LimbDivSmallInto(a: List[U32], d: U32, out: List[U32]) -> U32` — Writes `out = a / d` for `0 < d < 10^9`; returns the remainder.
+- `pub fun LimbMulPow10Into(a: List[U32], qLimbs: I64, fracMul: U32, out: List[U32])` — Writes `out = a * 10^(9*qLimbs) * fracMul` where `fracMul < 10^9`.
+- `pub fun LimbDigitCount(a: List[U32]) -> I64` — Returns the number of decimal digits of the magnitude `a` (`0` for an empty list).
+- `pub fun LimbDigitAt(a: List[U32], fromRight: I64) -> U32` — Extracts the decimal digit at position `fromRight` (`0` is the units digit) of magnitude `a`.
+- `pub fun LimbDivKnuthCore(u: List[U32], v: List[U32], q: List[U32])` — Knuth Algorithm D core division: writes quotient digits of `u / v` into `q` and leaves the
+- `pub struct LimbDivModResult { pub q: List[U32] pub r: List[U32] }` — Quotient and remainder pair returned by `LimbDivModAbs`.
+- `pub fun LimbDivModAbs(u: List[U32], v: List[U32]) -> LimbDivModResult` — Divides normalized magnitudes `u / v`, returning quotient and remainder (both normalized).
+- `pub const DEFAULT_PRECISION: I64` — Default significant-digit precision (IEEE 754 decimal128 / Python / C# financial standard).
+- `pub const DEFAULT_MAX_DIGITS: I64` — Default maximum number of significant coefficient digits.
+- `pub const DEFAULT_MAX_SCALE: I64` — Default maximum absolute decimal scale.
+- `pub const DEFAULT_MAX_EXPONENT: I64` — Default maximum scientific-notation exponent magnitude.
+- `pub const DEFAULT_MAX_POW_EXP: I64` — Default maximum integer exponent accepted by `Pow`.
+- `pub enum RoundingMode { HalfEven HalfUp HalfDown Up Down Ceiling Floor }` — IEEE 754 / financial rounding modes.
+- `pub fun RoundingMode.ToString(self) -> String` — Returns the canonical name of this rounding mode.
+- `pub struct DecimalLimits { pub maxDigits: I64 pub maxScale: I64 pub maxExponent: I64 pub maxPowExp: I64 }` — Hard resource limits enforced before allocation or expansion.
+- `pub fun DecimalLimits.Default() -> DecimalLimits` — Returns the default limits (`maxDigits = 10000`, `maxScale = 10000`,
+- `pub fun DecimalLimits.IsValid(self) -> Bool` — Returns `true` when every limit is positive (except `maxScale`, which may be zero).
+- `pub struct DecimalContext { pub precision: I64 pub rounding: RoundingMode pub limits: DecimalLimits }` — Arithmetic context controlling division/sqrt precision and rounding.
+- `pub fun DecimalContext.Default() -> DecimalContext` — Returns the default context: 28 significant digits, `HalfEven` rounding, default limits.
+- `pub fun DecimalContext.New(precision: I64, rounding: RoundingMode) -> DecimalContext` — Creates a context with the given significant-digit precision and rounding mode.
+- `pub fun DecimalContext.WithLimits(precision: I64, rounding: RoundingMode, limits: DecimalLimits) -> DecimalContext` — Creates a context with explicit precision, rounding mode, and resource limits.
+- `pub fun DecimalContext.IsValid(self) -> Bool` — Returns `true` when precision and limits are within supported bounds.
+
