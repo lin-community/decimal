@@ -3,8 +3,6 @@
 //! Includes `@NoGC` limb kernels for large operands and `I64`/`U64` fast paths for common
 //! 1~2-limb financial amounts. All operations enforce `DecimalLimits` before allocation.
 
-import std.strings
-
 /// Decimal value `coeff * 10^-scale`.
 ///
 /// Trailing zeros are preserved in `coeff`/`scale` (e.g. `1.2300` parses with `scale = 4`).
@@ -30,26 +28,44 @@ fun CheckScale(scale: I64, limits: DecimalLimits) -> Bool {
 
 /// Returns the `U64` magnitude of a 1~2-limb coefficient, or `None` for 3+ limb values.
 fun FastMag(c: BigInt) -> ?U64 {
-	if c.sign == 0 as I8 { return .Some(0 as U64) }
+	if c.sign == 0 as I8 {
+		return .Some(0 as U64)
+	}
 	let len = c.limbs.Len()
-	if len > 2 { return .None }
-	if len == 1 { return .Some(c.limbs[0] as U64) }
+	if len > 2 {
+		return .None
+	}
+	if len == 1 {
+		return .Some(c.limbs[0] as U64)
+	}
 	.Some(c.limbs[1] as U64 * 1000000000 as U64 + c.limbs[0] as U64)
 }
 
 fun AlignFastMag(mag: U64, delta: I64) -> ?U64 {
-	if delta == 0 { return .Some(mag) }
-	if delta > 18 { return .None }
-	if mag == 0 as U64 { return .Some(0 as U64) }
+	if delta == 0 {
+		return .Some(mag)
+	}
+	if delta > 18 {
+		return .None
+	}
+	if mag == 0 as U64 {
+		return .Some(0 as U64)
+	}
 	let mul = POW10_U64[delta]
-	if mag > MAX_U64 / mul { return .None }
+	if mag > MAX_U64 / mul {
+		return .None
+	}
 	.Some(mag * mul)
 }
 
 fun CompareTwiceU64(rest: U64, denom: U64) -> I64 {
 	let twice = rest * 2 as U64
-	if twice < denom { return -1 }
-	if twice > denom { return 1 }
+	if twice < denom {
+		return -1
+	}
+	if twice > denom {
+		return 1
+	}
 	0
 }
 
@@ -58,15 +74,21 @@ fun CompareTwiceBig(rest: BigInt, denom: BigInt) -> I64 {
 }
 
 fun LowestLimbOdd(v: BigInt) -> Bool {
-	if v.IsZero() { return false }
+	if v.IsZero() {
+		return false
+	}
 	v.limbs[0] % 2 as U32 != 0 as U32
 }
 
 fun ShouldIncrement(cmp: I64, nonZero: Bool, sign: I64, mode: RoundingMode, odd: Bool) -> Bool {
 	match mode {
 		.HalfEven => {
-			if cmp > 0 { return true }
-			if cmp == 0 { return odd }
+			if cmp > 0 {
+				return true
+			}
+			if cmp == 0 {
+				return odd
+			}
 			false
 		}
 		.HalfUp => cmp >= 0
@@ -83,7 +105,9 @@ fun ParseMantissaDigits(s: String, start: I64, end: I64, dotPos: I64, limits: De
 	for fnz < end && (fnz == dotPos || s.ByteAt(fnz) == b'0') {
 		fnz += 1
 	}
-	if fnz == end { return .Ok(BigInt.Zero()) }
+	if fnz == end {
+		return .Ok(BigInt.Zero())
+	}
 	var digits = end - fnz
 	if dotPos >= fnz && dotPos < end {
 		digits -= 1
@@ -118,23 +142,39 @@ fun CmpAbsScaled(la: List[U32], sa: I64, lb: List[U32], sb: I64) -> I64 {
 	let da = LimbDigitCount(la)
 	let db = LimbDigitCount(lb)
 	if da == 0 {
-		if db == 0 { return 0 }
+		if db == 0 {
+			return 0
+		}
 		return -1
 	}
-	if db == 0 { return 1 }
+	if db == 0 {
+		return 1
+	}
 	let effA = da - sa
 	let effB = db - sb
 	if effA != effB {
-		if effA < effB { return -1 }
+		if effA < effB {
+			return -1
+		}
 		return 1
 	}
 	let maxD = if da > db { da } else { db }
 	var p: I64 = 0
 	for p < maxD {
-		let digitA = if p < da { LimbDigitAt(la, da - 1 - p) } else { 0 as U32 }
-		let digitB = if p < db { LimbDigitAt(lb, db - 1 - p) } else { 0 as U32 }
+		let digitA = if p < da {
+			LimbDigitAt(la, da - 1 - p)
+		} else {
+			0 as U32
+		}
+		let digitB = if p < db {
+			LimbDigitAt(lb, db - 1 - p)
+		} else {
+			0 as U32
+		}
 		if digitA != digitB {
-			if digitA < digitB { return -1 }
+			if digitA < digitB {
+				return -1
+			}
 			return 1
 		}
 		p += 1
@@ -182,7 +222,9 @@ def Decimal {
 			return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
 		}
 		let n = s.Len()
-		if n == 0 { return .Err(DecimalError.InvalidSyntax("decimal: empty input")) }
+		if n == 0 {
+			return .Err(DecimalError.InvalidSyntax("decimal: empty input"))
+		}
 		var pos: I64 = 0
 		var neg = false
 		let first = s.ByteAt(0)
@@ -200,7 +242,9 @@ def Decimal {
 		var dotCount: I64 = 0
 		for mantEnd < n {
 			let b = s.ByteAt(mantEnd)
-			if b == b'e' || b == b'E' { break }
+			if b == b'e' || b == b'E' {
+				break
+			}
 			if b == b'.' {
 				dotCount += 1
 				if dotCount > 1 {
@@ -298,8 +342,12 @@ def Decimal {
 	/// Compares two decimals numerically, returning `Ordering`.
 	pub fun Cmp(self, other: Decimal) -> Ordering {
 		let c = self.CompareI64(other)
-		if c < 0 { return .Less }
-		if c > 0 { return .Greater }
+		if c < 0 {
+			return .Less
+		}
+		if c > 0 {
+			return .Greater
+		}
 		.Equal
 	}
 
@@ -308,10 +356,14 @@ def Decimal {
 		let sa = self.coeff.sign as I64
 		let sb = other.coeff.sign as I64
 		if sa != sb {
-			if sa < sb { return -1 }
+			if sa < sb {
+				return -1
+			}
 			return 1
 		}
-		if sa == 0 { return 0 }
+		if sa == 0 {
+			return 0
+		}
 		let fa = FastMag(self.coeff)
 		let fb = FastMag(other.coeff)
 		if let .Some(ma) = fa {
@@ -329,14 +381,18 @@ def Decimal {
 						} else if av > bv {
 							c = 1
 						}
-						if sa > 0 { return c }
+						if sa > 0 {
+							return c
+						}
 						return -c
 					}
 				}
 			}
 		}
 		let c = CmpAbsScaled(self.coeff.limbs, self.scale as I64, other.coeff.limbs, other.scale as I64)
-		if sa > 0 { return c }
+		if sa > 0 {
+			return c
+		}
 		-c
 	}
 
@@ -345,18 +401,30 @@ def Decimal {
 		let sa = self.coeff.sign as I64
 		let sb = other.coeff.sign as I64
 		if sa != sb {
-			if sa < sb { return .Less }
+			if sa < sb {
+				return .Less
+			}
 			return .Greater
 		}
-		if sa == 0 { return .Equal }
-		let c = CmpAbsScaled(self.coeff.limbs, self.scale as I64, other.coeff.limbs, other.scale as I64)
-		if sa > 0 {
-			if c < 0 { return .Less }
-			if c > 0 { return .Greater }
+		if sa == 0 {
 			return .Equal
 		}
-		if c < 0 { return .Greater }
-		if c > 0 { return .Less }
+		let c = CmpAbsScaled(self.coeff.limbs, self.scale as I64, other.coeff.limbs, other.scale as I64)
+		if sa > 0 {
+			if c < 0 {
+				return .Less
+			}
+			if c > 0 {
+				return .Greater
+			}
+			return .Equal
+		}
+		if c < 0 {
+			return .Greater
+		}
+		if c > 0 {
+			return .Less
+		}
 		.Equal
 	}
 
@@ -441,8 +509,16 @@ def Decimal {
 		if db > 0 && !other.coeff.IsZero() && other.coeff.DigitCount() + db > limits.maxDigits {
 			return .Err(DecimalError.LimitExceeded("decimal: add operand exceeds maxDigits"))
 		}
-		let ca = if da > 0 { self.coeff.MulPow10(da) } else { self.coeff }
-		let cb = if db > 0 { other.coeff.MulPow10(db) } else { other.coeff }
+		let ca = if da > 0 {
+			self.coeff.MulPow10(da)
+		} else {
+			self.coeff
+		}
+		let cb = if db > 0 {
+			other.coeff.MulPow10(db)
+		} else {
+			other.coeff
+		}
 		let res = ca.Add(cb)
 		if res.DigitCount() > limits.maxDigits {
 			return .Err(DecimalError.LimitExceeded("decimal: add result exceeds maxDigits"))

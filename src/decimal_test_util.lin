@@ -16,9 +16,9 @@ def TestRng {
 		if x == 0 as U64 {
 			x = 0x9E3779B97F4A7C15 as U64
 		}
-		x = x ^ x << 13 as U64
-		x = x ^ x >> 7 as U64
-		x = x ^ x << 17 as U64
+		x = x ^ (x << (13 as U64))
+		x = x ^ (x >> (7 as U64))
+		x = x ^ (x << (17 as U64))
 		self.state = x
 		x
 	}
@@ -215,7 +215,9 @@ fun RefLimbDivKnuthCoreU64(u: List[U32], v: List[U32], q: List[U32]) {
 		for qhat >= LIMB_BASE || qhat * vn2 > LIMB_BASE * rhat + un2 {
 			qhat -= 1
 			rhat += vn1
-			if rhat >= LIMB_BASE { break }
+			if rhat >= LIMB_BASE {
+				break
+			}
 		}
 		var borrow: U64 = 0
 		var carry: U64 = 0
@@ -335,7 +337,9 @@ fun AllMaxLimbs(len: I64) -> List[U32] {
 
 fun AssertLimbsEqual(t: ^testing.Test, got: List[U32], want: List[U32], label: String) {
 	t.Equal(got.Len(), want.Len(), label + " len")
-	if got.Len() != want.Len() { return }
+	if got.Len() != want.Len() {
+		return
+	}
 	var i: I64 = 0
 	for i < got.Len() {
 		if got[i] != want[i] {
