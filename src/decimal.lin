@@ -102,40 +102,57 @@ fun ShouldIncrement(cmp: I64, nonZero: Bool, sign: I64, mode: RoundingMode, odd:
 
 fun ParseMantissaDigits(s: String, start: I64, end: I64, dotPos: I64, limits: DecimalLimits) -> BigInt ! DecimalError {
 	var fnz = start
-	for fnz < end && (fnz == dotPos || s.ByteAt(fnz) == b'0') {
-		fnz += 1
-	}
-	if fnz == end {
-		return .Ok(BigInt.Zero())
-	}
-	var digits = end - fnz
-	if dotPos >= fnz && dotPos < end {
-		digits -= 1
-	}
-	if digits > limits.maxDigits {
-		return .Err(DecimalError.LimitExceeded("decimal: mantissa exceeds maxDigits"))
-	}
-	let limbs = List[U32].WithCapacity((digits + LIMB_DIGITS - 1) / LIMB_DIGITS)
-	var chunk: U64 = 0
-	var chunkDigits: I64 = 0
-	var i = end - 1
-	for i >= fnz {
-		if i != dotPos {
-			let b = s.ByteAt(i)
-			chunk = chunk + (b - b'0') as U64 * POW10_U64[chunkDigits]
-			chunkDigits += 1
-			if chunkDigits == LIMB_DIGITS {
-				limbs.Push(chunk as U32)
-				chunk = 0
-				chunkDigits = 0
+	fixed (s) {
+		unsafe {
+			let sp = s.AsPtr()
+			for fnz < end && (fnz == dotPos || *(sp + fnz) == b'0') {
+				fnz += 1
 			}
+			if fnz == end {
+				return .Ok(BigInt.Zero())
+			}
+			var digits = end - fnz
+			if dotPos >= fnz && dotPos < end {
+				digits -= 1
+			}
+			if digits > limits.maxDigits {
+				return .Err(DecimalError.LimitExceeded("decimal: mantissa exceeds maxDigits"))
+			}
+			// Fast path: <= 18 significant decimal digits fit in a single U64 (1-2 limbs).
+			if digits <= 18 {
+				var mag: U64 = 0
+				var i = fnz
+				for i < end {
+					if i != dotPos {
+						mag = mag * 10 as U64 + (*(sp + i) - b'0') as U64
+					}
+					i += 1
+				}
+				return .Ok(BigInt.FromU64(mag))
+			}
+			let limbs = List[U32].WithCapacity((digits + LIMB_DIGITS - 1) / LIMB_DIGITS)
+			var chunk: U64 = 0
+			var chunkDigits: I64 = 0
+			var i = end - 1
+			for i >= fnz {
+				if i != dotPos {
+					let b = *(sp + i)
+					chunk = chunk + (b - b'0') as U64 * POW10_U64[chunkDigits]
+					chunkDigits += 1
+					if chunkDigits == LIMB_DIGITS {
+						limbs.Push(chunk as U32)
+						chunk = 0
+						chunkDigits = 0
+					}
+				}
+				i -= 1
+			}
+			if chunkDigits > 0 {
+				limbs.Push(chunk as U32)
+			}
+			return .Ok(BigInt{ sign: 1 as I8; limbs: limbs })
 		}
-		i -= 1
 	}
-	if chunkDigits > 0 {
-		limbs.Push(chunk as U32)
-	}
-	.Ok(BigInt{ sign: 1 as I8; limbs: limbs })
 }
 
 fun CmpAbsScaled(la: List[U32], sa: I64, lb: List[U32], sb: I64) -> I64 {
