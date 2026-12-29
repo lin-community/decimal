@@ -103,6 +103,7 @@ fun ShouldIncrement(cmp: I64, nonZero: Bool, sign: I64, mode: RoundingMode, odd:
 fun ParseMantissaDigits(s: String, start: I64, end: I64, dotPos: I64, limits: DecimalLimits) -> BigInt ! DecimalError {
 	var fnz = start
 	fixed (s) {
+		// SAFETY: `s` is pinned by `fixed (s)` and `start <= fnz < end <= s.Len()`, so `*(sp + fnz)` is in bounds.
 		unsafe {
 			let sp = s.AsPtr()
 			for fnz < end && (fnz == dotPos || *(sp + fnz) == b'0') {
