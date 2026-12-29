@@ -321,7 +321,7 @@ def Decimal {
 			return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
 		}
 		let fracDigits = if dotPos >= 0 { mantEnd - dotPos - 1 } else { 0 }
-		if fracDigits > limits.maxScale + limits.maxExponent {
+		if fracDigits - limits.maxExponent > limits.maxScale {
 			return .Err(DecimalError.LimitExceeded("decimal: fractional digits exceed scale budget"))
 		}
 		var coeff = try ParseMantissaDigits(s, pos, mantEnd, dotPos, limits)

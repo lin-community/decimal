@@ -1,6 +1,6 @@
 [package]
 name = "decimal"
-version = "0.2.1"
+version = "0.2.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin, zero-dependency arbitrary-precision BigInt and financial Decimal arithmetic library."

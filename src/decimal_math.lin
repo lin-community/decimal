@@ -94,7 +94,7 @@ def Decimal {
 		let digitsB = B.DigitCount()
 		let eActual = digitsA - digitsB + other.scale as I64 - self.scale as I64
 		let resScale = p + 2 - eActual
-		if resScale > limits.maxScale + 8 || resScale < -limits.maxScale - 8 {
+		if resScale > limits.maxScale + p + 8 || resScale < -limits.maxScale - 8 {
 			return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
 		}
 		let shift = p + 2 - (digitsA - digitsB)
@@ -148,6 +148,12 @@ def Decimal {
 		}
 		let qDigits = q.DigitCount()
 		if qDigits <= p {
+			if !CheckScale(resScale, limits) {
+				return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+			}
+			if resScale > 2147483647 || resScale < -2147483648 {
+				return .Err(DecimalError.LimitExceeded("decimal: division scale overflows I32"))
+			}
 			let coeff = if sign < 0 { q.Neg() } else { q }
 			return .Ok(Decimal{ coeff: coeff; scale: resScale as I32 })
 		}
@@ -238,6 +244,9 @@ def Decimal {
 		if exp == 0 {
 			return .Ok(Decimal.One())
 		}
+		if exp < 0 && self.coeff.IsZero() {
+			return .Err(DecimalError.DivisionByZero("decimal: division by zero"))
+		}
 		let n = if exp < 0 { -exp } else { exp }
 		let sc = self.scale as I64
 		let absSc = if sc < 0 { -sc } else { sc }
@@ -289,7 +298,7 @@ def Decimal {
 			k += 1
 		}
 		let resScale = (k + s0) / 2
-		if resScale > limits.maxScale + 8 || resScale < -limits.maxScale - 8 {
+		if resScale > limits.maxScale + p + 8 || resScale < -limits.maxScale - 8 {
 			return .Err(DecimalError.LimitExceeded("decimal: sqrt scale exceeds maxScale"))
 		}
 		let N = if k == 0 { A } else { A.MulPow10(k) }
@@ -315,6 +324,12 @@ def Decimal {
 		}
 		let qDigits = Q.DigitCount()
 		if qDigits <= p {
+			if !CheckScale(resScale, limits) {
+				return .Err(DecimalError.LimitExceeded("decimal: sqrt scale exceeds maxScale"))
+			}
+			if resScale > 2147483647 || resScale < -2147483648 {
+				return .Err(DecimalError.LimitExceeded("decimal: sqrt scale overflows I32"))
+			}
 			return .Ok(Decimal{ coeff: Q; scale: resScale as I32 })
 		}
 		let drop = qDigits - p

@@ -3,6 +3,7 @@
 import std.testing
 import std.strings
 
+@When(BuildTarget.HAS_THREADS)
 fun RaceWorker(seed: U64, iters: I64) -> Bool {
 	var rng = TestRng.New(seed)
 	let samples: Slice[String] = [
@@ -78,6 +79,7 @@ fun RaceWorker(seed: U64, iters: I64) -> Bool {
 	ok
 }
 
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentDecimalOpsRace(t: ^testing.Test) {
 	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (run the 8-coroutine race test before
