@@ -153,3 +153,125 @@ fun BenchBigIntMul1000Digits(b: ^testing.Bench) {
 	}
 	b.Keep(counter[0])
 }
+
+@Bench
+fun BenchDecimalAddSmallInto(b: ^testing.Bench) {
+	let ls: Slice[String] = [
+		"19.99", "1234.56", "0.01", "99999.99", "-42.50", "1000000.00", "0.001", "-7.25",
+	]
+	let rs: Slice[String] = ["0.01", "0.44", "0.09", "0.01", "12.25", "0.99", "0.002", "3.50"]
+	let lefts: List[Decimal] = []
+	let rights: List[Decimal] = []
+	var i: I64 = 0
+	for i < 8 {
+		lefts.Push(BenchParseDec(ls[i]))
+		rights.Push(BenchParseDec(rs[i]))
+		i += 1
+	}
+	let reuseLimbs = List[U32].WithCapacity(4)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0] & 7
+		var dst = Decimal{ coeff: BigInt{ sign: 0 as I8; limbs: reuseLimbs }; scale: 0 }
+		_ = lefts[idx].AddInto(rights[idx], var dst)
+		b.Keep(dst.scale)
+		counter.Set(0, counter[0] + 1)
+	}
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchDecimalMulSmallInto(b: ^testing.Bench) {
+	let ls: Slice[String] = [
+		"19.99", "1234.56", "0.01", "99999.99", "-42.50", "1000000.00", "0.001", "-7.25",
+	]
+	let rs: Slice[String] = ["1.0825", "0.075", "3.5", "1.0001", "2.5", "1.13", "0.15", "1.29"]
+	let lefts: List[Decimal] = []
+	let rights: List[Decimal] = []
+	var i: I64 = 0
+	for i < 8 {
+		lefts.Push(BenchParseDec(ls[i]))
+		rights.Push(BenchParseDec(rs[i]))
+		i += 1
+	}
+	let reuseLimbs = List[U32].WithCapacity(4)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0] & 7
+		var dst = Decimal{ coeff: BigInt{ sign: 0 as I8; limbs: reuseLimbs }; scale: 0 }
+		_ = lefts[idx].MulInto(rights[idx], var dst)
+		b.Keep(dst.scale)
+		counter.Set(0, counter[0] + 1)
+	}
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchDecimalParseInto(b: ^testing.Bench) {
+	let samples: List[Slice[U8]] = [
+		b"19.99", b"-1234.56", b"0.000123", b"123456789012345.6789", b"-0.00", b"1.23e-4",
+		b"98765432109876543210.123456", b"0.0825",
+	]
+	let limits = DecimalLimits.Default()
+	let reuseLimbs = List[U32].WithCapacity(4)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0] & 7
+		var dst = Decimal{ coeff: BigInt{ sign: 0 as I8; limbs: reuseLimbs }; scale: 0 }
+		_ = Decimal.ParseSliceInto(samples[idx], limits, var dst)
+		b.Keep(dst.scale)
+		counter.Set(0, counter[0] + 1)
+	}
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchDecimalDiv28DigitsInto(b: ^testing.Bench) {
+	let ls: Slice[String] = ["1", "2", "12345.6789", "-1", "355", "1000000", "0.0001", "987654321"]
+	let rs: Slice[String] = ["7", "3", "0.00042", "3", "113", "7", "0.0000003", "12345"]
+	let lefts: List[Decimal] = []
+	let rights: List[Decimal] = []
+	var i: I64 = 0
+	for i < 8 {
+		lefts.Push(BenchParseDec(ls[i]))
+		rights.Push(BenchParseDec(rs[i]))
+		i += 1
+	}
+	let ctx = DecimalContext.Default()
+	let reuseLimbs = List[U32].WithCapacity(8)
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0] & 7
+		var dst = Decimal{ coeff: BigInt{ sign: 0 as I8; limbs: reuseLimbs }; scale: 0 }
+		_ = lefts[idx].DivInto(rights[idx], ctx, var dst)
+		b.Keep(dst.scale)
+		counter.Set(0, counter[0] + 1)
+	}
+	b.Keep(counter[0])
+}
+
+@Bench
+fun BenchDecimalFormatInto(b: ^testing.Bench) {
+	let samples: List[Decimal] = [
+		BenchParseDec("19.99"),
+		BenchParseDec("-1234.56"),
+		BenchParseDec("0.000123"),
+		BenchParseDec("123456789012345.6789"),
+		BenchParseDec("0.00"),
+		BenchParseDec("0.000123"),
+		BenchParseDec("98765432109876543210.123456"),
+		BenchParseDec("0.0825"),
+	]
+	let buf: Array[U8, 64] = Array.Zero()
+	let counter: List[I64] = [0]
+	b.Iter { =>
+		let idx = counter[0] & 7
+		let n = match samples[idx].FormatInto(buf.AsSlice()) {
+			.Ok(v) => v
+			.Err(_) => 0
+		}
+		b.Keep(n)
+		counter.Set(0, counter[0] + 1)
+	}
+	b.Keep(counter[0])
+}

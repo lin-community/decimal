@@ -17,7 +17,7 @@ English | [简体中文](README.zh-CN.md)
 - **Financial `Decimal`**: `coeff * 10^-scale` preserving trailing zeros (`1.2300` stays `1.2300` until `Normalize()`), plain decimal formatting, exact parsing of signs/decimals/scientific notation, and explicit `DecimalContext` precision/rounding.
 - **7 IEEE / financial rounding modes**: `HalfEven` (banker's default), `HalfUp`, `HalfDown`, `Up`, `Down`, `Ceiling`, `Floor`.
 - **Budgeted limits & safety**: `DecimalLimits.Default()` (`maxDigits = 10000`, `maxScale = 10000`, `maxExponent = 100000`, `maxPowExp = 10000`) and `DecimalContext.Default()` (`precision = 28`, `HalfEven`). Huge exponents (`Parse("1e999999999")`), oversized mantissas, oversized powers (`Pow(2, 1000000)`) and division by zero are rejected before unbounded allocation with structured `DecimalError`.
-- **Pure Lin, zero dependencies, zero unsafe**: only `core.*` / `std.*` (`std.strings` / `std.testing` helpers); no FFI, no external libraries, no `unsafe` blocks, no global mutable caches. Works on all targets including wasm32 / JS (no OS or network calls).
+- **Pure Lin, zero dependencies**: only `core.*` / `std.*`; no FFI (`std.ffi`/`core.ffi`/`@Extern`/`@Link`), no external libraries, no global mutable caches, and all hot-path `fixed`/`unsafe` pointer blocks are isolated with explicit `// SAFETY:` comments (enforced in CI). Works on all targets including `wasm32-wasi` and `js-none`.
 
 ### Quick Start
 
@@ -61,27 +61,32 @@ fun Example() {
 - `errors.lin`: `DecimalErrorKind { InvalidSyntax; DivisionByZero; Overflow; LimitExceeded; InvalidScale }`, `DecimalError`.
 - `limits.lin`: `DecimalLimits` (`Default`), `RoundingMode`, `DecimalContext` (`Default`, `New`, `WithLimits`).
 - `limbs.lin`: `@NoGC` Base-10^9 limb kernels and `LimbDivModAbs` (`@NoGC` + Knuth Algorithm D normalization).
-- `bigint.lin`: `BigInt` — `Zero`, `One`, `FromI64`, `FromU64`, `Parse` / `ParseWith`, `ToString`, `Add`, `Sub`, `Mul`, `MulPow10`, `Div`, `Rem`, `DivRem`, `DivSmall`, `DivRemSmall`, `Pow` / `PowWith`, `Gcd`, `SqrtFloor`, `Cmp` / `CompareI64`, `Abs`, `Neg`, `DigitCount`, `ToU64Checked`, `ToI64Checked`.
-- `decimal.lin`: `Decimal` — `Zero`, `One`, `FromI64`, `FromMantissaScale`, `Parse` / `ParseWith`, `ToString`, `Cmp` / `CompareI64` / `CmpGeneric`, `Add` / `AddGeneric`, `Sub` / `SubGeneric`, `Mul` / `MulGeneric`, `Abs`, `Neg`, `Equals`, `IsZero`; plus `AddGeneric`/`SubGeneric`/`MulGeneric` as differential reference paths.
-- `decimal_math.lin`: `Decimal` — `Div` / `DivWith`, `DivRem`, `Rem`, `Pow` / `PowWith`, `Sqrt` / `SqrtWith`, `Round` / `RoundWith`, `Quantize` / `QuantizeWith`, `Normalize`, `ToFixed` / `ToFixedWith`, `ToI64Checked`, `ToF64`.
+- `bigint.lin`: `BigInt` — `Zero`, `One`, `FromI64`, `FromU64`, `Parse` / `ParseWith`, `ToString`, `AppendTo`, `Add`, `Sub`, `Mul`, `MulPow10`, `Div`, `Rem`, `DivRem`, `DivSmall`, `DivRemSmall`, `Pow` / `PowWith`, `Gcd`, `SqrtFloor`, `Cmp` / `CompareI64`, `Abs`, `Neg`, `DigitCount`, `ToU64Checked`, `ToI64Checked`.
+- `decimal.lin`: `Decimal` — `Zero`, `One`, `FromI64`, `FromMantissaScale`, `Parse` / `ParseWith`, `ParseSlice` / `ParseSliceWith` / `ParseSliceInto`, `ToString`, `AppendTo`, `FormatInto`, `Cmp` / `CompareI64` / `CmpGeneric`, `Add` / `AddInto` / `AddGeneric`, `Sub` / `SubInto` / `SubGeneric`, `Mul` / `MulInto` / `MulGeneric`, `Abs`, `Neg`, `Equals`, `IsZero`; plus `AddGeneric`/`SubGeneric`/`MulGeneric` as differential reference paths.
+- `decimal_math.lin`: `Decimal` — `Div` / `DivWith` / `DivInto`, `DivRem`, `Rem`, `Pow` / `PowWith`, `Sqrt` / `SqrtWith`, `Round` / `RoundWith`, `Quantize` / `QuantizeWith`, `Normalize`, `ToFixed` / `ToFixedWith`, `ToI64Checked`, `ToF64`.
 
 ### Performance Baselines
 
-Measured with the isolated official `Lin 0.20.2` toolchain on `aarch64-macos`:
+Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1`:
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 300ms .
 ```
 
-| Benchmark | Median | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchDecimalAddSmall` | 1.0 µs | 5.1% | 64 B | 2 |
-| `BenchDecimalMulSmall` | 1.1 µs | 6.3% | 64 B | 2 |
-| `BenchDecimalParse` | 1.4 µs | 1.1% | 72 B | 2 |
-| `BenchDecimalDiv28Digits` | 7.2 µs | 4.1% | 467 B | 14 |
-| `BenchBigIntMul1000Digits` | 161.3 µs | 3.4% | 935 B | 2 |
+| Benchmark | `0.2.2` Baseline | `0.2.3` Optimized | Speedup | Allocs (`0.2.3`) | Python C `_decimal` / `int` ref |
+|---|---:|---:|---:|---:|---:|
+| `BenchBigIntMul1000Digits` | 27.8 us (923 B / 2) | **9.8 us** | **2.84×** | 939 B / 2 | 4.62 us |
+| `BenchDecimalDiv28Digits` | 1.7 us (465 B / 14) | **452.3 ns** | **3.76×** | **63 B / 2** (-86% allocs) | 97.3 ns |
+| `BenchDecimalDiv28DigitsInto` | 1.7 us *(vs `DivWith`)* | **255.3 ns** | **6.66×** | **0 B / 0** | 97.3 ns |
+| `BenchDecimalAddSmall` | 279.2 ns (64 B / 2) | **256.8 ns** | **1.09×** | 64 B / 2 | 75.9 ns |
+| `BenchDecimalAddSmallInto` | 279.2 ns *(vs `Add`)* | **42.3 ns** | **6.60×** | **0 B / 0** | 75.9 ns |
+| `BenchDecimalMulSmall` | 240.8 ns (64 B / 2) | 252.0 ns *(alloc-bound)* | ~1.0× | 64 B / 2 | 77.6 ns |
+| `BenchDecimalMulSmallInto` | 240.8 ns *(vs `Mul`)* | **32.6 ns** | **7.39×** | **0 B / 0** | 77.6 ns |
+| `BenchDecimalParse` | 334.7 ns (72 B / 2) | **291.8 ns** | **1.15×** | 64 B / 2 | 82.2 ns |
+| `BenchDecimalParseInto` | 334.7 ns *(vs `Parse`)* | **82.3 ns** | **4.07×** | **0 B / 0** | 82.2 ns |
+| `BenchDecimalFormatInto` | — | **52.3 ns** | — | **0 B / 0** | — |
 
-Notes (honest bottleneck analysis, no benchmark-specific shortcuts): on `0.20.2` a single GC-backed `List` allocation costs roughly `0.45–0.9 µs`, so the 1~2-limb fast paths (2 allocations: list header + backing buffer) are allocation-bound at ~1.1 µs; the arithmetic itself is sub-microsecond. `DivWith` uses a scalar divisor path for `10^drop <= 10^9`, reducing it from 26 to 14 allocations/op. `BenchBigIntMul1000Digits` uses the `@NoGC` schoolbook limb kernel with only 2 allocations (input limbs are pre-parsed; results are consumed via `b.Keep`). All benchmark samples rotate over 8 (or 4) deterministic inputs.
+Notes (honest bottleneck analysis): on `0.22.0-rc.1`, allocating a fresh GC-backed `List[U32]` (list header + backing array = 2 allocs) costs ~185–200 ns, so value-returning `Add`/`Mul`/`Parse` are allocation-bound while the arithmetic/parsing itself is 30–80 ns (exposed directly by the zero-alloc `*Into` / `FormatInto` APIs, which beat CPython's C `_decimal` on `AddInto` and `MulInto` and match it on `ParseInto`). `DivWith` now runs on a 16-limb stack buffer (14 -> 2 allocs), and `LimbMulInto` pre-packs base-`10^18` super-limbs with split `(accLo, accHi)` 64-bit accumulators.
 
 ### Validation Coverage
 
@@ -99,7 +104,7 @@ Notes (honest bottleneck analysis, no benchmark-specific shortcuts): on `0.20.2`
 - Parsing accepts only ASCII digits, optional leading sign, at most one `.` and optional `e`/`E` exponent; whitespace, underscores, commas, radix prefixes and non-ASCII digits are rejected.
 - `Round`/`Quantize`/`ToFixed` use default `HalfEven`; use `*With` variants for explicit rounding modes. Target scale arguments outside `[-maxScale, maxScale]` return `.InvalidScale`.
 - `ToI64Checked` treats any non-zero fractional part as `.Overflow` (it never silently truncates).
-- `Decimal` tracks `BigInt` coefficients in `List[U32]` limbs; small operations therefore allocate one GC-backed limb list. No global mutable buffers or unsafe optimizations are used.
+- `Decimal` tracks `BigInt` coefficients in `List[U32]` limbs; value-returning operations allocate a fresh limb list, while hot loops can reuse an existing destination via `AddInto`, `SubInto`, `MulInto`, `DivInto`, `ParseSliceInto`, `FormatInto`, and `AppendTo` (`0 B / 0 allocs`).
 
 ### Development
 

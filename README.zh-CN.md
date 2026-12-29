@@ -17,7 +17,7 @@ Pure-Lin, zero-dependency arbitrary-precision `BigInt` and financial-grade `Deci
 - **金融级 `Decimal`**：值 = `coeff * 10^-scale`，保留尾随零（`1.2300` 在 `Normalize()` 前保持 `1.2300`）；支持普通十进制输出、符号/小数点/科学计数法解析、`Abs`/`Neg`/`Cmp`/`Equals`。
 - **7 种 IEEE/金融舍入模式**：`HalfEven`（银行家舍入，默认）、`HalfUp`、`HalfDown`、`Up`、`Down`、`Ceiling`、`Floor`；`Round`/`Quantize`/`ToFixed` 与 `DivWith`/`SqrtWith`/`PowWith` 全部遵循该模式。
 - **预算与安全上限**：`DecimalLimits.Default()`（`maxDigits = 10000`、`maxScale = 10000`、`maxExponent = 100000`、`maxPowExp = 10000`）；`DecimalContext.Default()`（`precision = 28`、`HalfEven`）。`Parse("1e999999999")`、`Parse("1e-999999999")`、`Pow(10, 9999999)`、`Pow(2, 1000000)`、除零、超长尾数/指数均在无界分配前返回结构化 `DecimalError`。
-- **纯 Lin、零依赖、零 `unsafe`**：仅使用 `core.*` / `std.*`；无 `std.ffi`/`core.ffi`/`@Extern`/`@Link`、无外部依赖、无全局可变缓存、无自旋原子锁；全目标可编译（含 wasm32 / JS）。
+- **纯 Lin、零依赖**：仅使用 `core.*` / `std.*`；无 `std.ffi`/`core.ffi`/`@Extern`/`@Link`、无外部依赖、无全局可变缓存、无自旋原子锁；热路径中隔离使用的 `fixed`/`unsafe` 均附显式 `// SAFETY:` 注释（CI 强制校验）；全目标可编译（含 `wasm32-wasi` / `js-none`）。
 
 ### 快速示例
 
@@ -57,27 +57,32 @@ fun Example() {
 - `errors.lin`：`DecimalErrorKind { InvalidSyntax; DivisionByZero; Overflow; LimitExceeded; InvalidScale }`、`DecimalError`。
 - `limits.lin`：`DecimalLimits`（`Default`、`IsValid`）、`RoundingMode`、`DecimalContext`（`Default`、`New`、`WithLimits`）。
 - `limbs.lin`：`@NoGC` limb 内核（`LimbAddInto`、`LimbSubInto`、`LimbMulInto`、`LimbMulSmallInto`、`LimbDivSmallInto`、`LimbMulPow10Into`、`LimbDivKnuthCore`）与 `LimbDivModAbs`。
-- `bigint.lin`：`BigInt` — `Zero`、`One`、`FromI64`、`FromU64`、`Parse`/`ParseWith`、`ToString`、`Add`、`Sub`、`Mul`、`MulPow10`、`Div`、`Rem`、`DivRem`、`DivSmall`、`DivRemSmall`、`Pow`/`PowWith`、`Gcd`、`SqrtFloor`、`Cmp`/`CompareI64`、`Abs`、`Neg`、`DigitCount`、`ToU64Checked`、`ToI64Checked`。
-- `decimal.lin`：`Decimal` — `Zero`、`One`、`FromI64`、`FromMantissaScale`、`Parse`/`ParseWith`、`ToString`、`Cmp`/`CompareI64`/`CmpGeneric`、`Add`/`AddGeneric`、`Sub`/`SubGeneric`、`Mul`/`MulGeneric`、`Abs`、`Neg`、`Equals`、`IsZero`。
-- `decimal_math.lin`：`Decimal` — `Div`/`DivWith`、`DivRem`、`Rem`、`Pow`/`PowWith`、`Sqrt`/`SqrtWith`、`Round`/`RoundWith`、`Quantize`/`QuantizeWith`、`Normalize`、`ToFixed`/`ToFixedWith`、`ToI64Checked`、`ToF64`。
+- `bigint.lin`：`BigInt` — `Zero`、`One`、`FromI64`、`FromU64`、`Parse`/`ParseWith`、`ToString`、`AppendTo`、`Add`、`Sub`、`Mul`、`MulPow10`、`Div`、`Rem`、`DivRem`、`DivSmall`、`DivRemSmall`、`Pow`/`PowWith`、`Gcd`、`SqrtFloor`、`Cmp`/`CompareI64`、`Abs`、`Neg`、`DigitCount`、`ToU64Checked`、`ToI64Checked`。
+- `decimal.lin`：`Decimal` — `Zero`、`One`、`FromI64`、`FromMantissaScale`、`Parse`/`ParseWith`、`ParseSlice`/`ParseSliceWith`/`ParseSliceInto`、`ToString`、`AppendTo`、`FormatInto`、`Cmp`/`CompareI64`/`CmpGeneric`、`Add`/`AddInto`/`AddGeneric`、`Sub`/`SubInto`/`SubGeneric`、`Mul`/`MulInto`/`MulGeneric`、`Abs`、`Neg`、`Equals`、`IsZero`。
+- `decimal_math.lin`：`Decimal` — `Div`/`DivWith`/`DivInto`、`DivRem`、`Rem`、`Pow`/`PowWith`、`Sqrt`/`SqrtWith`、`Round`/`RoundWith`、`Quantize`/`QuantizeWith`、`Normalize`、`ToFixed`/`ToFixedWith`、`ToI64Checked`、`ToF64`。
 
 ### 性能基线（Performance Baselines）
 
-使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
+使用官方 `Lin 0.22.0-rc.1` 在 Apple Silicon（`aarch64-macos`）实测：
 
 ```bash
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --samples 5 --time 300ms .
 ```
 
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchDecimalAddSmall` | 1.0 µs | 5.1% | 64 B | 2 |
-| `BenchDecimalMulSmall` | 1.1 µs | 6.3% | 64 B | 2 |
-| `BenchDecimalParse` | 1.4 µs | 1.1% | 72 B | 2 |
-| `BenchDecimalDiv28Digits` | 7.2 µs | 4.1% | 467 B | 14 |
-| `BenchBigIntMul1000Digits` | 161.3 µs | 3.4% | 935 B | 2 |
+| 基准 | `0.2.2` 基线 | `0.2.3` 优化后 | 加速比 | 分配（`0.2.3`） | Python C `_decimal` / `int` 参考 |
+|---|---:|---:|---:|---:|---:|
+| `BenchBigIntMul1000Digits` | 27.8 us (923 B / 2) | **9.8 us** | **2.84×** | 939 B / 2 | 4.62 us |
+| `BenchDecimalDiv28Digits` | 1.7 us (465 B / 14) | **452.3 ns** | **3.76×** | **63 B / 2**（分配 -86%） | 97.3 ns |
+| `BenchDecimalDiv28DigitsInto` | 1.7 us *（对比 `DivWith`）* | **255.3 ns** | **6.66×** | **0 B / 0** | 97.3 ns |
+| `BenchDecimalAddSmall` | 279.2 ns (64 B / 2) | **256.8 ns** | **1.09×** | 64 B / 2 | 75.9 ns |
+| `BenchDecimalAddSmallInto` | 279.2 ns *（对比 `Add`）* | **42.3 ns** | **6.60×** | **0 B / 0** | 75.9 ns |
+| `BenchDecimalMulSmall` | 240.8 ns (64 B / 2) | 252.0 ns *（受分配限制）* | ~1.0× | 64 B / 2 | 77.6 ns |
+| `BenchDecimalMulSmallInto` | 240.8 ns *（对比 `Mul`）* | **32.6 ns** | **7.39×** | **0 B / 0** | 77.6 ns |
+| `BenchDecimalParse` | 334.7 ns (72 B / 2) | **291.8 ns** | **1.15×** | 64 B / 2 | 82.2 ns |
+| `BenchDecimalParseInto` | 334.7 ns *（对比 `Parse`）* | **82.3 ns** | **4.07×** | **0 B / 0** | 82.2 ns |
+| `BenchDecimalFormatInto` | — | **52.3 ns** | — | **0 B / 0** | — |
 
-说明（如实记录实测瓶颈，不做压测特判或删校验）：`0.20.2` 下单次 GC 支撑的 `List` 分配约 `0.45–0.9 µs`，1~2 limb 快路径（2 次分配）约 1.1 µs 属分配受限；`Parse` 已改为单遍 mantissa 分组构造，仅 2 次分配；`DivWith` 对 `10^drop <= 10^9` 走标量除数路径，分配从 26 降至 14 次/op；`BigIntMul1000Digits` 使用 `@NoGC` schoolbook 内核且仅 2 次分配（输入预解析，结果经 `b.Keep` 消费）。所有基准轮转 8（或 4）组确定性样本。
+说明（如实记录实测瓶颈）：`0.22.0-rc.1` 下新建一个 GC `List[U32]`（头 + 底层数组 = 2 次分配）约耗时 185–200 ns，因此返回值版本 `Add`/`Mul`/`Parse` 受分配限制，而实际算术/解析内核仅 30–80 ns（可通过零分配 `*Into` / `FormatInto` API 直接释放，`AddInto`/`MulInto` 快于 CPython C `_decimal`，`ParseInto` 持平）。`DivWith` 改为 16-limb 栈上计算（分配 14 -> 2），`LimbMulInto` 采用栈预打包 base-`10^18` 超级 limb 与拆分 `(accLo, accHi)` 64 位累加器。
 
 ### 验证覆盖与压测
 
@@ -95,7 +100,7 @@ lin bench . --samples 5 --time 200ms
 - 解析仅接受 ASCII 数字、可选前导 `+`/`-`、最多一个 `.` 与可选 `e`/`E` 指数；空白、下划线、逗号、进制前缀、非 ASCII 数字均拒收。
 - `Round`/`Quantize`/`ToFixed` 默认 `HalfEven`，需要其他模式请用 `*With`；目标 scale 超出 `[-maxScale, maxScale]` 返回 `.InvalidScale`。
 - `ToI64Checked` 对任何非零小数部分返回 `.Overflow`（不做静默截断）。
-- `Decimal` 以 `List[U32]` limb 存储 `BigInt` 系数，小运算仍会分配一个 GC 支撑的 limb 列表；未使用全局可变缓冲或 `unsafe` 优化。
+- `Decimal` 以 `List[U32]` limb 存储 `BigInt` 系数，返回值 API 会分配新 limb 列表；热循环可使用 `AddInto`、`SubInto`、`MulInto`、`DivInto`、`ParseSliceInto`、`FormatInto` 与 `AppendTo` 复用目标缓冲实现 `0 B / 0 allocs`。
 - 并发测试将 8 协程测试置于分配密集型测试之前执行，以保持 `--race` 稳定性。
 
 ### 本地开发检查

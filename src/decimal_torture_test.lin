@@ -388,3 +388,170 @@ fun TestTortureParseAndFormatEdgeCases(t: ^testing.Test) {
 		ExpectDecErr(t, Decimal.Parse(bad), DecimalErrorKind.LimitExceeded, "reject limit: " + bad)
 	}
 }
+
+@Test
+fun TestZeroAllocIntoSliceParseAndFormatApis(t: ^testing.Test) {
+	let limits = DecimalLimits.Default()
+	let ctx = DecimalContext.Default()
+
+	// 1. ParseSlice / ParseSliceWith / ParseSliceInto parity across small, 18-digit, >18-digit, scientific, zero
+	let samples: Slice[String] = [
+		"0",
+		"-0.000",
+		"19.99",
+		"-1234.56",
+		"0.000123",
+		"1.23e-4",
+		"5E+6",
+		"999999999999999999",
+		"123456789012345678901234567890.123456789",
+		"-98765432109876543210.00000123",
+	]
+	var dst = Decimal{
+		coeff: BigInt{ sign: 0 as I8; limbs: List[U32].WithCapacity(8) }
+		scale: 0
+	}
+	for s in samples {
+		let bytes = s.Bytes()
+		let exp = ParseDec(t, s)
+		let gotSlice = match Decimal.ParseSlice(bytes) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("ParseSlice failed for " + s + ": " + e.ToString())
+				Decimal.Zero()
+			}
+		}
+		t.Equal(gotSlice.ToString(), exp.ToString(), "ParseSlice ToString " + s)
+		t.Equal(gotSlice.scale, exp.scale, "ParseSlice scale " + s)
+
+		match Decimal.ParseSliceInto(bytes, limits, var dst) {
+			.Ok(_) => {}
+			.Err(e) => t.Error("ParseSliceInto failed for " + s + ": " + e.ToString())
+		}
+		t.Equal(dst.ToString(), exp.ToString(), "ParseSliceInto ToString " + s)
+		t.Equal(dst.scale, exp.scale, "ParseSliceInto scale " + s)
+
+		// FormatInto exact length + 1-byte-short Overflow check + AppendTo parity
+		let expStr = exp.ToString()
+		let buf = List[U8].WithCapacity(expStr.Len())
+		var bi: I64 = 0
+		for bi < expStr.Len() {
+			buf.Push(0u8)
+			bi += 1
+		}
+		let written = match dst.FormatInto(buf.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => {
+				t.Error("FormatInto failed for " + s + ": " + e.ToString())
+				0
+			}
+		}
+		t.Equal(written, expStr.Len(), "FormatInto len " + s)
+		t.Equal(String.FromBytes(buf.AsSlice()[0..written]), expStr, "FormatInto text " + s)
+		if expStr.Len() > 0 {
+			let shortSlice = buf.AsSlice()[0..expStr.Len() - 1]
+			match dst.FormatInto(shortSlice) {
+				.Ok(_) => t.Error("expected Overflow for short FormatInto buffer on " + s)
+				.Err(e) => t.Equal(e.kind, DecimalErrorKind.Overflow)
+			}
+		}
+
+		let sb = StringBuilder.New()
+		dst.AppendTo(sb)
+		t.Equal(sb.Build(), expStr, "AppendTo text " + s)
+
+		let bsb = StringBuilder.New()
+		dst.coeff.AppendTo(bsb)
+		t.Equal(bsb.Build(), dst.coeff.ToString(), "BigInt.AppendTo " + s)
+	}
+
+	// 2. AddInto / SubInto / MulInto / DivInto parity across small, U128 (2-limb * 2-limb), and multi-limb + aliasing safety
+	let lhsList: Slice[String] = [
+		"19.99",
+		"-42.50",
+		"99999999999999999.99",
+		"12345678901234567890123456789.123",
+		"0.00",
+		"355",
+		"-1",
+	]
+	let rhsList: Slice[String] = [
+		"0.01",
+		"12.25",
+		"99999999999999999.01",
+		"-9876543210987654321098765432.877",
+		"0.00",
+		"113",
+		"3",
+	]
+	var i: I64 = 0
+	for i < lhsList.Len() {
+		let a = ParseDec(t, lhsList[i])
+		let b = ParseDec(t, rhsList[i])
+
+		let expAdd = match a.Add(b) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("Add failed: " + e.ToString())
+				Decimal.Zero()
+			}
+		}
+		t.AssertOk(a.AddInto(b, var dst))
+		t.Equal(dst.ToString(), expAdd.ToString(), "AddInto parity")
+
+		let expSub = match a.Sub(b) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("Sub failed: " + e.ToString())
+				Decimal.Zero()
+			}
+		}
+		t.AssertOk(a.SubInto(b, var dst))
+		t.Equal(dst.ToString(), expSub.ToString(), "SubInto parity")
+
+		let expMul = match a.Mul(b) {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Error("Mul failed: " + e.ToString())
+				Decimal.Zero()
+			}
+		}
+		t.AssertOk(a.MulInto(b, var dst))
+		t.Equal(dst.ToString(), expMul.ToString(), "MulInto parity")
+
+		if !b.IsZero() {
+			let expDiv = match a.DivWith(b, ctx) {
+				.Ok(v) => v
+				.Err(e) => {
+					t.Error("DivWith failed: " + e.ToString())
+					Decimal.Zero()
+				}
+			}
+			t.AssertOk(a.DivInto(b, ctx, var dst))
+			t.Equal(dst.ToString(), expDiv.ToString(), "DivInto parity")
+		}
+		i += 1
+	}
+
+	// 3. Aliasing safety: dst aliases self or other
+	var aliasA = ParseDec(t, "123.45")
+	let aliasB = ParseDec(t, "67.89")
+	t.AssertOk(aliasA.AddInto(aliasB, var aliasA))
+	t.Equal(aliasA.ToString(), "191.34")
+	t.AssertOk(aliasA.SubInto(aliasB, var aliasA))
+	t.Equal(aliasA.ToString(), "123.45")
+	t.AssertOk(aliasA.MulInto(aliasA, var aliasA))
+	t.Equal(aliasA.ToString(), "15239.9025")
+	t.AssertOk(aliasA.DivInto(ParseDec(t, "3"), ctx, var aliasA))
+	t.Equal(aliasA.ToString(), "5079.9675")
+
+	// 4. Error paths on *Into APIs
+	match aliasA.DivInto(Decimal.Zero(), ctx, var dst) {
+		.Ok(_) => t.Error("expected DivisionByZero")
+		.Err(e) => t.Equal(e.kind, DecimalErrorKind.DivisionByZero)
+	}
+	match Decimal.ParseSliceInto(b"not-a-number", limits, var dst) {
+		.Ok(_) => t.Error("expected InvalidSyntax")
+		.Err(e) => t.Equal(e.kind, DecimalErrorKind.InvalidSyntax)
+	}
+}

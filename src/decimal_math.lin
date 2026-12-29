@@ -1,5 +1,7 @@
 //! Decimal division, remainder, power, square root, rounding, and conversion kernels.
 
+import core.mem
+
 /// Rounds a scaled quotient `q + rem / denom` after dropping `dropDigits` decimal digits.
 fun RoundScaledQuotient(
 	q: BigInt,
@@ -68,6 +70,124 @@ fun ValidateContext(ctx: DecimalContext) -> ?DecimalError {
 	.None
 }
 
+/// Stack-allocated zero-intermediate-alloc division kernel for 1-limb divisors (`B < 10^9`)
+/// when the scaled numerator fits in `<= 15` limbs (135 decimal digits, covering default 28-digit division).
+/// Returns `.Some(scale)` after writing normalized quotient limbs into `outBuf[0..outLen]`, or `.None` to fall back.
+struct StackDivOut {
+	ok: Bool
+	qLen: I64
+	finalScale: I64
+}
+
+@NoGC
+@Unsafe
+fun DivStackSmallCore(
+	aLimbs: List[U32],
+	b0: U32,
+	shift: I64,
+	resScale: I64,
+	prefScale: I64,
+	p: I64,
+	sign: I64,
+	rounding: RoundingMode,
+	bp: *U32,
+) -> StackDivOut {
+	let al = aLimbs.Len()
+	let qLimbs = shift / LIMB_DIGITS
+	let remDigits = shift - qLimbs * LIMB_DIGITS
+	if al + qLimbs > 14 {
+		return StackDivOut{ ok: false; qLen: 0; finalScale: 0 }
+	}
+	var i: I64 = 0
+	for i < qLimbs {
+		*(bp + i) = 0u32
+		i += 1
+	}
+	let fracMul = POW10_U64[remDigits]
+	var carry: U64 = 0u64
+	i = 0
+	for i < al {
+		let t = aLimbs[i] as U64 * fracMul + carry
+		let cNext = t / LIMB_BASE
+		*(bp + i + qLimbs) = (t - cNext * LIMB_BASE) as U32
+		carry = cNext
+		i += 1
+	}
+	var numLen = al + qLimbs
+	if carry != 0u64 {
+		*(bp + numLen) = carry as U32
+		numLen += 1
+	}
+	let rem = LimbDivSmallPtr(bp, numLen, b0, bp)
+	var qLen = LimbTrimLenPtr(bp, numLen)
+	var curScale = resScale
+
+	if rem == 0u32 {
+		// Exact terminating division: strip trailing zeros in place down to preferred scale.
+		for curScale > prefScale && qLen > 0 {
+			let lo = *(bp + 0)
+			if lo == 0u32 && curScale - prefScale >= LIMB_DIGITS {
+				var k: I64 = 0
+				for k + 1 < qLen {
+					*(bp + k) = *(bp + k + 1)
+					k += 1
+				}
+				qLen -= 1
+				curScale -= LIMB_DIGITS
+			} else if lo % 10u32 == 0u32 {
+				var zCount: I64 = 1
+				var tmp = lo / 10u32
+				let maxStrip = curScale - prefScale
+				for zCount < maxStrip && zCount < 8 && tmp % 10u32 == 0u32 {
+					tmp = tmp / 10u32
+					zCount += 1
+				}
+				_ = LimbDivSmallPtr(bp, qLen, POW10_U64[zCount] as U32, bp)
+				qLen = LimbTrimLenPtr(bp, qLen)
+				curScale -= zCount
+			} else {
+				break
+			}
+		}
+		if LimbDigitCountPtr(bp, qLen) <= p {
+			return StackDivOut{ ok: true; qLen: qLen; finalScale: curScale }
+		}
+	}
+
+	let qDigits = LimbDigitCountPtr(bp, qLen)
+	if qDigits <= p {
+		return StackDivOut{ ok: true; qLen: qLen; finalScale: curScale }
+	}
+	let drop = qDigits - p
+	if drop > 9 {
+		return StackDivOut{ ok: false; qLen: 0; finalScale: 0 }
+	}
+	let dropDiv = POW10_U64[drop] as U32
+	let qLow = LimbDivSmallPtr(bp, qLen, dropDiv, bp)
+	qLen = LimbTrimLenPtr(bp, qLen)
+	let half = dropDiv / 2u32
+	var cmp: I64 = 0
+	if qLow < half {
+		cmp = -1
+	} else if qLow > half {
+		cmp = 1
+	} else if rem != 0u32 {
+		cmp = 1
+	}
+	let nonZero = qLow != 0u32 || rem != 0u32
+	let odd = qLen > 0 && (*(bp + 0) & 1u32) != 0u32
+	if ShouldIncrement(cmp, nonZero, sign, rounding, odd) {
+		qLen = LimbAddOnePtr(bp, qLen)
+	}
+	var finalScale = curScale - drop
+	if LimbDigitCountPtr(bp, qLen) > p {
+		_ = LimbDivSmallPtr(bp, qLen, 10u32, bp)
+		qLen = LimbTrimLenPtr(bp, qLen)
+		finalScale -= 1
+	}
+	StackDivOut{ ok: true; qLen: qLen; finalScale: finalScale }
+}
+
 def Decimal {
 	/// Division using the default context (28 significant digits, `HalfEven`).
 	pub fun Div(self, other: Decimal) -> Decimal ! DecimalError {
@@ -88,16 +208,67 @@ def Decimal {
 		let p = ctx.precision
 		let limits = ctx.limits
 		let sign = self.coeff.sign as I64 * other.coeff.sign as I64
-		let A = self.coeff.Abs()
-		let B = other.coeff.Abs()
-		let digitsA = A.DigitCount()
-		let digitsB = B.DigitCount()
+		let digitsA = LimbDigitCount(self.coeff.limbs)
+		let digitsB = LimbDigitCount(other.coeff.limbs)
 		let eActual = digitsA - digitsB + other.scale as I64 - self.scale as I64
 		let resScale = p + 2 - eActual
 		if resScale > limits.maxScale + p + 8 || resScale < -limits.maxScale - 8 {
 			return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
 		}
 		let shift = p + 2 - (digitsA - digitsB)
+		// Fast stack-allocated path for 1-limb divisors (zero intermediate heap allocations).
+		if shift >= 0 && other.coeff.limbs.Len() == 1 && self.coeff.limbs.Len() + shift / LIMB_DIGITS <= 14 {
+			// SAFETY: POD stack array; `DivStackSmallCore` writes indices `0..numLen` before reading them.
+			let buf: Array[U32, 16] = unsafe mem.Uninit[Array[U32, 16]]()
+			let prefScale = self.scale as I64 - other.scale as I64
+			// SAFETY: `buf` is a stack-allocated 16-limb array; `al + qLimbs <= 14` guarantees indices stay in `[0, 15]`.
+			let sOut = unsafe DivStackSmallCore(
+				self.coeff.limbs,
+				other.coeff.limbs[0],
+				shift,
+				resScale,
+				prefScale,
+				p,
+				sign,
+				ctx.rounding,
+				buf.AsPtr(),
+			)
+			if sOut.ok {
+				if !CheckScale(sOut.finalScale, limits) {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+				}
+				if sOut.finalScale > 2147483647 || sOut.finalScale < -2147483648 {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale overflows I32"))
+				}
+				if sOut.qLen == 0 {
+					return .Ok(Decimal{ coeff: BigInt.Zero(); scale: sOut.finalScale as I32 })
+				}
+				let limbs = LimbAllocRaw(sOut.qLen)
+				// SAFETY: `limbs` has length `sOut.qLen <= 16` and `buf` has 16 valid elements in `[0, sOut.qLen)`.
+				unsafe {
+					fixed (limbs) {
+						let lp = limbs.AsPtr()
+						let bp = buf.AsPtr()
+						var k: I64 = 0
+						for k < sOut.qLen {
+							*(lp + k) = *(bp + k)
+							k += 1
+						}
+					}
+				}
+				if LimbDigitCount(limbs) > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: division result exceeds maxDigits"))
+				}
+				let s8: I8 = if sign < 0 { -1 as I8 } else { 1 as I8 }
+				return .Ok(Decimal{
+					coeff: BigInt{ sign: s8; limbs: limbs }
+					scale: sOut.finalScale as I32
+				})
+			}
+		}
+
+		let A = self.coeff.Abs()
+		let B = other.coeff.Abs()
 		var q = BigInt.Zero()
 		var rem = BigInt.Zero()
 		var denom = B
@@ -176,6 +347,73 @@ def Decimal {
 		}
 		let coeff = if sign < 0 { coeffMag.Neg() } else { coeffMag }
 		.Ok(Decimal{ coeff: coeff; scale: finalScale as I32 })
+	}
+
+	/// Division rounded to `ctx.precision` significant digits writing directly into reusable `dst`
+	/// (zero heap allocations on the 1-limb stack fast path when `dst.coeff.limbs` has sufficient capacity).
+	/// Safe when `dst` aliases `self` or `other`.
+	pub fun DivInto(self, other: Decimal, ctx: DecimalContext, var dst: Decimal) -> Unit ! DecimalError {
+		if let .Some(e) = ValidateContext(ctx) {
+			return .Err(e)
+		}
+		if other.coeff.IsZero() {
+			return .Err(DecimalError.DivisionByZero("decimal: division by zero"))
+		}
+		if self.coeff.IsZero() {
+			dst.coeff.sign = 0 as I8
+			dst.coeff.limbs.Clear()
+			dst.scale = 0
+			return .Ok(.())
+		}
+		let p = ctx.precision
+		let limits = ctx.limits
+		let sign = self.coeff.sign as I64 * other.coeff.sign as I64
+		let digitsA = LimbDigitCount(self.coeff.limbs)
+		let digitsB = LimbDigitCount(other.coeff.limbs)
+		let eActual = digitsA - digitsB + other.scale as I64 - self.scale as I64
+		let resScale = p + 2 - eActual
+		if resScale > limits.maxScale + p + 8 || resScale < -limits.maxScale - 8 {
+			return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+		}
+		let shift = p + 2 - (digitsA - digitsB)
+		if shift >= 0 && other.coeff.limbs.Len() == 1 && self.coeff.limbs.Len() + shift / LIMB_DIGITS <= 14 {
+			// SAFETY: POD stack array; `DivStackSmallCore` writes indices `0..numLen` before reading them.
+			let buf: Array[U32, 16] = unsafe mem.Uninit[Array[U32, 16]]()
+			let prefScale = self.scale as I64 - other.scale as I64
+			// SAFETY: `buf` is a stack-allocated 16-limb array; `al + qLimbs <= 14` guarantees indices stay in `[0, 15]`.
+			let sOut = unsafe DivStackSmallCore(
+				self.coeff.limbs,
+				other.coeff.limbs[0],
+				shift,
+				resScale,
+				prefScale,
+				p,
+				sign,
+				ctx.rounding,
+				buf.AsPtr(),
+			)
+			if sOut.ok {
+				if !CheckScale(sOut.finalScale, limits) {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale exceeds maxScale"))
+				}
+				if sOut.finalScale > 2147483647 || sOut.finalScale < -2147483648 {
+					return .Err(DecimalError.LimitExceeded("decimal: division scale overflows I32"))
+				}
+				// SAFETY: `buf` has 16 limbs and `0 <= sOut.qLen <= 16`.
+				let dCount = unsafe LimbDigitCountPtr(buf.AsPtr(), sOut.qLen)
+				if dCount > limits.maxDigits {
+					return .Err(DecimalError.LimitExceeded("decimal: division result exceeds maxDigits"))
+				}
+				// SAFETY: `buf` has 16 limbs and `0 <= sOut.qLen <= 16`.
+				unsafe BigIntSetLimbsPtr(var dst.coeff, buf.AsPtr(), sOut.qLen, sign)
+				dst.scale = sOut.finalScale as I32
+				return .Ok(.())
+			}
+		}
+		let res = try self.DivWith(other, ctx)
+		BigIntCopyInto(res.coeff, var dst.coeff)
+		dst.scale = res.scale
+		.Ok(.())
 	}
 
 	/// Exact truncating division and remainder (`self == q * other + r`, `|r| < |other|`).
@@ -402,7 +640,7 @@ def Decimal {
 			if drop <= 18 {
 				let div = POW10_U64[drop]
 				let q = mag / div
-				let rem = mag % div
+				let rem = mag - q * div
 				let nonZero = rem != 0 as U64
 				let cmp = CompareTwiceU64(rem, div)
 				let odd = q % 2 as U64 != 0 as U64
@@ -468,9 +706,28 @@ def Decimal {
 		}
 		var coeff = self.coeff
 		var scale = self.scale as I64
-		for scale > 0 && coeff.limbs.Len() > 0 && coeff.limbs[0] % 10 as U32 == 0 as U32 {
-			coeff = coeff.DivSmall(10 as U32)
-			scale -= 1
+		for scale > 0 && coeff.limbs.Len() > 0 && coeff.limbs[0] % 10u32 == 0u32 {
+			let lo = coeff.limbs[0]
+			if lo == 0u32 && scale >= LIMB_DIGITS {
+				let oldLen = coeff.limbs.Len()
+				let next = List[U32].WithCapacity(oldLen - 1)
+				var i: I64 = 1
+				for i < oldLen {
+					next.Push(coeff.limbs[i])
+					i += 1
+				}
+				coeff = BigInt{ sign: coeff.sign; limbs: next }
+				scale -= LIMB_DIGITS
+			} else {
+				var zCount: I64 = 1
+				var tmp = lo / 10u32
+				for zCount < scale && zCount < 8 && tmp % 10u32 == 0u32 {
+					tmp = tmp / 10u32
+					zCount += 1
+				}
+				coeff = coeff.DivSmall(POW10_U64[zCount] as U32)
+				scale -= zCount
+			}
 		}
 		Decimal{ coeff: coeff; scale: scale as I32 }
 	}

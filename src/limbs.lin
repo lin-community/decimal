@@ -3,6 +3,8 @@
 //! Limbs are little-endian (`limbs[0]` is the least significant). Every normalized limb is in
 //! `[0, 999_999_999]`, so a single `U64` product plus carry always fits with room to spare.
 
+import core.mem
+
 /// Base of the limb radix as `U64` (`10^9`).
 pub const LIMB_BASE: U64 = 1000000000 as U64
 /// Base of the squared super-limb radix as `U64` (`10^18`).
@@ -20,16 +22,205 @@ pub const POW10_U64: Slice[U64] = [
 	10000000000000000 as U64, 100000000000000000 as U64, 1000000000000000000 as U64,
 ]
 
+/// Precomputed `MAX_U64 / 10^k` for `k = 0..18` (slice descriptor -> zero stack copy on indexing).
+const MAX_DIV_POW10: Slice[U64] = [
+	18446744073709551615u64, 1844674407370955161u64, 184467440737095516u64, 18446744073709551u64,
+	1844674407370955u64, 184467440737095u64, 18446744073709u64, 1844674407370u64, 184467440737u64,
+	18446744073u64, 1844674407u64, 184467440u64, 18446744u64, 1844674u64, 184467u64, 18446u64,
+	1844u64, 184u64, 18u64,
+]
+
+/// Two-digit ASCII lookup table `"000102...99"` as a slice descriptor (zero stack copy on indexing).
+const DIGITS_200: Slice[U8] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
 /// Maximum `U64` value.
 pub const MAX_U64: U64 = 0xFFFFFFFFFFFFFFFF as U64
+
+/// Formats a `U32` limb (`0 <= val < 10^9`) as exactly 9 zero-padded ASCII digits at `dst[0..9]`.
+@NoGC
+@Unsafe
+fun FormatLimb9Ptr(val: U32, dst: *U8) {
+	let v = val as U64
+	let top = v / 100000000u64
+	let r8 = v - top * 100000000u64
+	let hi4 = r8 / 10000u64
+	let lo4 = r8 - hi4 * 10000u64
+	let p0 = hi4 / 100u64
+	let p1 = hi4 - p0 * 100u64
+	let p2 = lo4 / 100u64
+	let p3 = lo4 - p2 * 100u64
+	*(dst + 0) = (b'0' as U64 + top) as U8
+	let i0 = (p0 << 1u64) as I64
+	let i1 = (p1 << 1u64) as I64
+	let i2 = (p2 << 1u64) as I64
+	let i3 = (p3 << 1u64) as I64
+	*(dst + 1) = DIGITS_200[i0]
+	*(dst + 2) = DIGITS_200[i0 + 1]
+	*(dst + 3) = DIGITS_200[i1]
+	*(dst + 4) = DIGITS_200[i1 + 1]
+	*(dst + 5) = DIGITS_200[i2]
+	*(dst + 6) = DIGITS_200[i2 + 1]
+	*(dst + 7) = DIGITS_200[i3]
+	*(dst + 8) = DIGITS_200[i3 + 1]
+}
+
+/// Formats `val: U64` in base-10 into `dst[0..20]` without leading zeros and returns bytes written (`1..20`).
+@NoGC
+@Unsafe
+fun FormatU64Ptr(val: U64, dst: *U8) -> I64 {
+	if val < 10u64 {
+		*(dst + 0) = (b'0' as U64 + val) as U8
+		return 1
+	}
+	if val < 100u64 {
+		let idx = (val << 1u64) as I64
+		*(dst + 0) = DIGITS_200[idx]
+		*(dst + 1) = DIGITS_200[idx + 1]
+		return 2
+	}
+	if val < 10000u64 {
+		let q = val / 100u64
+		let r = val - q * 100u64
+		let ir = (r << 1u64) as I64
+		if q < 10u64 {
+			*(dst + 0) = (b'0' as U64 + q) as U8
+			*(dst + 1) = DIGITS_200[ir]
+			*(dst + 2) = DIGITS_200[ir + 1]
+			return 3
+		}
+		let iq = (q << 1u64) as I64
+		*(dst + 0) = DIGITS_200[iq]
+		*(dst + 1) = DIGITS_200[iq + 1]
+		*(dst + 2) = DIGITS_200[ir]
+		*(dst + 3) = DIGITS_200[ir + 1]
+		return 4
+	}
+	// SAFETY: POD stack array; only indices `[pos..20)` written below are read.
+	var tmp: Array[U8, 20] = unsafe mem.Uninit[Array[U8, 20]]()
+	var pos: I64 = 20
+	var x = val
+	for x >= 100u64 {
+		let q = x / 100u64
+		let r = x - q * 100u64
+		let idx = (r << 1u64) as I64
+		pos -= 2
+		tmp[pos] = DIGITS_200[idx]
+		tmp[pos + 1] = DIGITS_200[idx + 1]
+		x = q
+	}
+	if x >= 10u64 {
+		let idx = (x << 1u64) as I64
+		pos -= 2
+		tmp[pos] = DIGITS_200[idx]
+		tmp[pos + 1] = DIGITS_200[idx + 1]
+	} else {
+		pos -= 1
+		tmp[pos] = (b'0' as U64 + x) as U8
+	}
+	let n = 20 - pos
+	var i: I64 = 0
+	for i < n {
+		*(dst + i) = tmp[pos + i]
+		i += 1
+	}
+	n
+}
+
+/// Returns decimal digit count of `v: U64` (`0` for `v == 0`, `1..20` otherwise) with binary search.
+@NoGC
+@Inline
+fun U64DigitCount(v: U64) -> I64 {
+	if v == 0u64 {
+		return 0
+	}
+	if v < 1000000000u64 {
+		if v < 10000u64 {
+			if v < 100u64 {
+				return if v < 10u64 { 1 } else { 2 }
+			}
+			return if v < 1000u64 { 3 } else { 4 }
+		}
+		if v < 1000000u64 {
+			return if v < 100000u64 { 5 } else { 6 }
+		}
+		if v < 100000000u64 {
+			return if v < 10000000u64 { 7 } else { 8 }
+		}
+		return 9
+	}
+	if v < 100000000000000u64 {
+		if v < 100000000000u64 {
+			return if v < 10000000000u64 { 10 } else { 11 }
+		}
+		if v < 10000000000000u64 {
+			return if v < 1000000000000u64 { 12 } else { 13 }
+		}
+		return 14
+	}
+	if v < 100000000000000000u64 {
+		if v < 10000000000000000u64 {
+			return if v < 1000000000000000u64 { 15 } else { 16 }
+		}
+		return 17
+	}
+	if v < 10000000000000000000u64 {
+		return if v < 1000000000000000000u64 { 18 } else { 19 }
+	}
+	20
+}
+
+/// Returns decimal digit count of `v: U32` (`0` for `v == 0`, `1..9` for normalized limbs).
+@NoGC
+@Inline
+fun U32DigitCount(v: U32) -> I64 {
+	if v == 0u32 {
+		return 0
+	}
+	if v < 10000u32 {
+		if v < 100u32 {
+			return if v < 10u32 { 1 } else { 2 }
+		}
+		return if v < 1000u32 { 3 } else { 4 }
+	}
+	if v < 1000000u32 {
+		return if v < 100000u32 { 5 } else { 6 }
+	}
+	if v < 100000000u32 {
+		return if v < 10000000u32 { 7 } else { 8 }
+	}
+	if v < 1000000000u32 {
+		return 9
+	}
+	10
+}
+
+/// Allocates a `List[U32]` with length `n` whose backing storage will be fully overwritten by the caller.
+fun LimbAllocRaw(n: I64) -> List[U32] {
+	let out = List[U32].WithCapacity(n)
+	// SAFETY: `WithCapacity(n)` reserves `n` `U32` POD slots; callers (`LimbMulInto`, `LimbAddInto`, etc.) overwrite all `n` slots before read.
+	unsafe {
+		out.SetLen(n)
+	}
+	out
+}
 
 /// Allocates a `List[U32]` filled with `n` zero limbs (non-`@NoGC` allocation helper).
 pub fun LimbAllocZeros(n: I64) -> List[U32] {
 	let out = List[U32].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		out.Push(0 as U32)
-		i += 1
+	if n <= 0 {
+		return out
+	}
+	// SAFETY: `WithCapacity(n)` reserves `n` `U32` slots; all `n` slots are zeroed immediately below.
+	unsafe {
+		out.SetLen(n)
+		fixed (out) {
+			let p = out.AsPtr()
+			var i: I64 = 0
+			for i < n {
+				*(p + i) = 0u32
+				i += 1
+			}
+		}
 	}
 	out
 }
@@ -145,6 +336,7 @@ struct LimbDivMod1e18Result {
 /// Uses the exact reciprocal `m = ceil(2^151 / 5^18) = 0x24e4bba3a4875741cebfcc8b9891`
 /// with native `U128` multiplies (x86_64 `MUL` / ARM64 `UMULH`).
 @NoGC
+@Inline
 fun LimbDivMod1e18(x: U128) -> LimbDivMod1e18Result {
 	let xLo = x.Low()
 	let xHi = x.High()
@@ -164,9 +356,92 @@ fun LimbDivMod1e18(x: U128) -> LimbDivMod1e18Result {
 	LimbDivMod1e18Result{ q: U128.FromParts(qLo, qHi); r: r }
 }
 
-/// Writes `out = a * b` using Comba column-major `U128` base-10^18 super-limb multiplication.
-/// Uses native `U128` multiplies (x86_64 `MUL` / ARM64 `UMULH`) with zero divisions in the
-/// inner loop and flushes carries every 300 products so `U128` cannot overflow at any size.
+/// Comba column-major base-10^18 super-limb multiply writing `sa + sb` base-10^18 words into `outSuper`.
+@NoGC
+@Unsafe
+fun LimbMulPackedSuper64(ap: *U64, sa: I64, bp: *U64, sb: I64, outSuper: *U64) {
+	let n = sa + sb
+	var carryLo: U64 = 0u64
+	var carryHi: U64 = 0u64
+	var k: I64 = 0
+	for k < n {
+		let pStart = if k >= sb { k - sb + 1 } else { 0 }
+		let pEnd = if k < sa { k } else { sa - 1 }
+		var accLo = carryLo
+		var accHi = carryHi
+		var p = pStart
+		var q = k - pStart
+		for p <= pEnd {
+			let prod = *(ap + p) as U128 * *(bp + q) as U128
+			let lo = prod.Low()
+			let hi = prod.High()
+			let nLo = accLo + lo
+			let c = if nLo < accLo { 1u64 } else { 0u64 }
+			accLo = nLo
+			accHi = accHi + hi + c
+			p += 1
+			q -= 1
+		}
+		let sp = LimbDivMod1e18(U128.FromParts(accLo, accHi))
+		carryLo = sp.q.Low()
+		carryHi = sp.q.High()
+		*(outSuper + k) = sp.r
+		k += 1
+	}
+}
+
+/// Fast path for <= 128 super-limbs (<= 2,304 decimal digits): packs base-10^9 limbs into stack
+/// base-10^18 `U64` arrays, runs `LimbMulPackedSuper64`, and unpacks into `op[0..total)`.
+@NoGC
+@Unsafe
+fun LimbMulSmallPacked(ap: *U32, al: I64, bp: *U32, bl: I64, op: *U32, total: I64) {
+	let sa = (al + 1) / 2
+	let sb = (bl + 1) / 2
+	let fullA = al / 2
+	let fullB = bl / 2
+	// SAFETY: POD stack arrays; indices `0..sa`, `0..sb`, `0..sa+sb` are written before read.
+	let paBuf: Array[U64, 128] = unsafe mem.Uninit[Array[U64, 128]]()
+	// SAFETY: POD stack array; indices `0..sb` are written before read.
+	let pbBuf: Array[U64, 128] = unsafe mem.Uninit[Array[U64, 128]]()
+	// SAFETY: POD stack array; indices `0..sa+sb` are written by `LimbMulPackedSuper64` before read.
+	let outBuf: Array[U64, 256] = unsafe mem.Uninit[Array[U64, 256]]()
+	let pap = paBuf.AsPtr()
+	let pbp = pbBuf.AsPtr()
+	let osp = outBuf.AsPtr()
+	var i: I64 = 0
+	for i < fullA {
+		*(pap + i) = *(ap + i * 2) as U64 + *(ap + i * 2 + 1) as U64 * LIMB_BASE
+		i += 1
+	}
+	if (al & 1) != 0 {
+		*(pap + fullA) = *(ap + fullA * 2) as U64
+	}
+	i = 0
+	for i < fullB {
+		*(pbp + i) = *(bp + i * 2) as U64 + *(bp + i * 2 + 1) as U64 * LIMB_BASE
+		i += 1
+	}
+	if (bl & 1) != 0 {
+		*(pbp + fullB) = *(bp + fullB * 2) as U64
+	}
+	LimbMulPackedSuper64(pap, sa, pbp, sb, osp)
+	var k: I64 = 0
+	for k * 2 < total {
+		let v = *(osp + k)
+		let hiL = v / LIMB_BASE
+		let loL = v - hiL * LIMB_BASE
+		let idx = k * 2
+		*(op + idx) = loL as U32
+		if idx + 1 < total {
+			*(op + idx + 1) = hiL as U32
+		}
+		k += 1
+	}
+}
+
+/// Writes `out = a * b` using Comba column-major base-10^18 super-limb multiplication with
+/// split `(accLo, accHi)` 64-bit accumulators and stack pre-packing up to 2,304 decimal digits.
+/// Flushes carries every 300 products on huge operands so `U128` cannot overflow at any size.
 /// `out` must have at least `a.Len() + b.Len()` pre-allocated limbs.
 @NoGC
 pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
@@ -190,11 +465,21 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 	let asl = a.AsSlice()
 	let bsl = b.AsSlice()
 	let osl = out.AsSlice()
-	var carry: U128 = 0u128
-	var k: I64 = 0
 	fixed (asl) {
 		fixed (bsl) {
 			fixed (osl) {
+				// Fast path: pre-pack base-10^18 super-limbs on stack (<= 128 super-limbs = 2,304 digits).
+				// Max column sum is <= 128 * (10^18)^2 = 1.28e38 < U128.MAX (3.40e38), so zero mid-loop flushes needed.
+				if sa <= 128 && sb <= 128 {
+					// SAFETY: `asl`, `bsl`, `osl` are pinned via `fixed`; `sa, sb <= 128`; indices stay within `al`, `bl`, `total`.
+					unsafe {
+						LimbMulSmallPacked(asl.AsPtr(), al, bsl.AsPtr(), bl, osl.AsPtr(), total)
+					}
+					return
+				}
+
+				var carry: U128 = 0u128
+				var k: I64 = 0
 				// SAFETY: slices are pinned via fixed; ai in [0, fullA*2), bi in [0, fullB*2), idx in [0, total).
 				unsafe {
 					let ap = asl.AsPtr()
@@ -203,7 +488,8 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 					for k * 2 < total {
 						var pStart = if k >= sb { k - sb + 1 } else { 0 }
 						var pEnd = if k < sa { k } else { sa - 1 }
-						var loAcc = carry
+						var accLo = carry.Low()
+						var accHi = carry.High()
 						var hiCarry: U128 = 0u128
 						// Peel odd tail elements outside the hot loop so inner reads are unconditional pairs.
 						if oddB && pStart <= pEnd && k - pStart == fullB {
@@ -213,7 +499,10 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 								*(ap + pStart * 2) as U64
 							}
 							let pb = *(bp + fullB * 2) as U64
-							loAcc = loAcc + pa as U128 * pb as U128
+							let prod = pa as U128 * pb as U128
+							let nLo = accLo + prod.Low()
+							accHi = accHi + prod.High() + (if nLo < accLo { 1u64 } else { 0u64 })
+							accLo = nLo
 							pStart += 1
 						}
 						if oddA && pStart <= pEnd && pEnd == fullA {
@@ -224,7 +513,10 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 							} else {
 								*(bp + qb * 2) as U64
 							}
-							loAcc = loAcc + pa as U128 * pb as U128
+							let prod = pa as U128 * pb as U128
+							let nLo = accLo + prod.Low()
+							accHi = accHi + prod.High() + (if nLo < accLo { 1u64 } else { 0u64 })
+							accLo = nLo
 							pEnd -= 1
 						}
 						var ai = pStart * 2
@@ -234,7 +526,10 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 							for p <= pEnd {
 								let pa = *(ap + ai) as U64 + *(ap + ai + 1) as U64 * LIMB_BASE
 								let pb = *(bp + bi) as U64 + *(bp + bi + 1) as U64 * LIMB_BASE
-								loAcc = loAcc + pa as U128 * pb as U128
+								let prod = pa as U128 * pb as U128
+								let nLo = accLo + prod.Low()
+								accHi = accHi + prod.High() + (if nLo < accLo { 1u64 } else { 0u64 })
+								accLo = nLo
 								ai += 2
 								bi -= 2
 								p += 1
@@ -244,12 +539,16 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 							for p <= pEnd {
 								let pa = *(ap + ai) as U64 + *(ap + ai + 1) as U64 * LIMB_BASE
 								let pb = *(bp + bi) as U64 + *(bp + bi + 1) as U64 * LIMB_BASE
-								loAcc = loAcc + pa as U128 * pb as U128
+								let prod = pa as U128 * pb as U128
+								let nLo = accLo + prod.Low()
+								accHi = accHi + prod.High() + (if nLo < accLo { 1u64 } else { 0u64 })
+								accLo = nLo
 								batch += 1
 								if batch == 300 {
-									let sp = LimbDivMod1e18(loAcc)
+									let sp = LimbDivMod1e18(U128.FromParts(accLo, accHi))
 									hiCarry = hiCarry + sp.q
-									loAcc = sp.r as U128
+									accLo = sp.r
+									accHi = 0u64
 									batch = 0
 								}
 								ai += 2
@@ -257,13 +556,15 @@ pub fun LimbMulInto(a: List[U32], b: List[U32], out: List[U32]) {
 								p += 1
 							}
 						}
-						let spEnd = LimbDivMod1e18(loAcc)
+						let spEnd = LimbDivMod1e18(U128.FromParts(accLo, accHi))
 						carry = hiCarry + spEnd.q
 						let outSuper = spEnd.r
+						let hiL = outSuper / LIMB_BASE
+						let loL = outSuper - hiL * LIMB_BASE
 						let idx = k * 2
-						*(op + idx) = (outSuper % LIMB_BASE) as U32
+						*(op + idx) = loL as U32
 						if idx + 1 < total {
-							*(op + idx + 1) = (outSuper / LIMB_BASE) as U32
+							*(op + idx + 1) = hiL as U32
 						}
 						k += 1
 					}
@@ -334,13 +635,64 @@ pub fun LimbDigitCount(a: List[U32]) -> I64 {
 	if al == 0 {
 		return 0
 	}
-	var top = a[al - 1] as U64
-	var d: I64 = (al - 1) * LIMB_DIGITS
-	for top > 0 {
-		top = top / 10 as U64
-		d += 1
+	(al - 1) * LIMB_DIGITS + U32DigitCount(a[al - 1])
+}
+
+/// Returns the decimal digit count of `len` normalized limbs at `p`.
+@NoGC
+@Unsafe
+fun LimbDigitCountPtr(p: *U32, len: I64) -> I64 {
+	if len <= 0 {
+		return 0
 	}
-	d
+	(len - 1) * LIMB_DIGITS + U32DigitCount(*(p + len - 1))
+}
+
+/// Divides `len` limbs at `src` by `0 < d < 10^9`, writing quotient into `dst` (may alias `src`).
+/// Returns the `U32` remainder.
+@NoGC
+@Unsafe
+fun LimbDivSmallPtr(src: *U32, len: I64, d: U32, dst: *U32) -> U32 {
+	let dv = d as U64
+	var rem: U64 = 0u64
+	var i = len - 1
+	for i >= 0 {
+		let cur = rem * LIMB_BASE + *(src + i) as U64
+		let q = cur / dv
+		*(dst + i) = q as U32
+		rem = cur - q * dv
+		i -= 1
+	}
+	rem as U32
+}
+
+/// Adds `1` in place to `len` normalized limbs at `p`, returning the new normalized length.
+@NoGC
+@Unsafe
+fun LimbAddOnePtr(p: *U32, len: I64) -> I64 {
+	var i: I64 = 0
+	for i < len {
+		let v = *(p + i) + 1u32
+		if v < LIMB_BASE_U32 {
+			*(p + i) = v
+			return len
+		}
+		*(p + i) = 0u32
+		i += 1
+	}
+	*(p + len) = 1u32
+	len + 1
+}
+
+/// Trims trailing high-order zero limbs from `p[0..len]` and returns the new length.
+@NoGC
+@Unsafe
+fun LimbTrimLenPtr(p: *U32, len: I64) -> I64 {
+	var n = len
+	for n > 0 && *(p + n - 1) == 0u32 {
+		n -= 1
+	}
+	n
 }
 
 /// Extracts the decimal digit at position `fromRight` (`0` is the units digit) of magnitude `a`.
