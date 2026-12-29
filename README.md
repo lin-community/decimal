@@ -4,7 +4,7 @@ Pure-Lin, zero-dependency arbitrary-precision `BigInt` and financial-grade `Deci
 
 纯 Lin 零依赖任意精度 `BigInt` 与金融级 `Decimal` 算术库。
 
-[English](#english) | [简体中文](#简体中文)
+English | [简体中文](README.zh-CN.md)
 
 ---
 

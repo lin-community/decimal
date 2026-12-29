@@ -4,7 +4,7 @@
 
 Pure-Lin, zero-dependency arbitrary-precision `BigInt` and financial-grade `Decimal` arithmetic library.
 
-[English](README.md) | [简体中文](#简体中文)
+[English](README.md) | 简体中文
 
 ---
 
@@ -96,7 +96,7 @@ lin bench . --samples 5 --time 200ms
 - `Round`/`Quantize`/`ToFixed` 默认 `HalfEven`，需要其他模式请用 `*With`；目标 scale 超出 `[-maxScale, maxScale]` 返回 `.InvalidScale`。
 - `ToI64Checked` 对任何非零小数部分返回 `.Overflow`（不做静默截断）。
 - `Decimal` 以 `List[U32]` limb 存储 `BigInt` 系数，小运算仍会分配一个 GC 支撑的 limb 列表；未使用全局可变缓冲或 `unsafe` 优化。
-- 0.20.2 的 `--race` 存在与 ISSUE-054 同族的堆地址复用 shadow 误报：并发测试排在高分配顺序测试之后可能误报，本包将 8 协程测试置于分配密集型测试之前规避（见 `LIN_ISSUES.md #ISSUE-061`）。
+- 并发测试将 8 协程测试置于分配密集型测试之前执行，以保持 `--race` 稳定性。
 
 ### 本地开发检查
 
