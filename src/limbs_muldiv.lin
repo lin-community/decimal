@@ -3,6 +3,7 @@
 import core.mem
 
 /// Comba column-major base-10^18 super-limb multiply writing `sa + sb` base-10^18 words into `outSuper`.
+// SAFETY: Caller guarantees `ap[0..sa)`, `bp[0..sb)`, and `outSuper[0..sa+sb)` are valid non-overlapping `U64` buffers.
 @NoGC
 @Unsafe
 fun LimbMulPackedSuper64(ap: *U64, sa: I64, bp: *U64, sb: I64, outSuper: *U64) {
@@ -38,6 +39,7 @@ fun LimbMulPackedSuper64(ap: *U64, sa: I64, bp: *U64, sb: I64, outSuper: *U64) {
 
 /// Fast path for <= 128 super-limbs (<= 2,304 decimal digits): packs base-10^9 limbs into stack
 /// base-10^18 `U64` arrays, runs `LimbMulPackedSuper64`, and unpacks into `op[0..total)`.
+// SAFETY: Caller guarantees `al <= 256`, `bl <= 256`, `total >= al + bl`, and valid `ap`/`bp`/`op` limb buffers.
 @NoGC
 @Unsafe
 fun LimbMulSmallPacked(ap: *U32, al: I64, bp: *U32, bl: I64, op: *U32, total: I64) {

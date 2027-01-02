@@ -95,7 +95,7 @@ jobs:
                   s = line.strip()
                   if s.startswith("//"):
                       continue
-                  if re.search(r"\bunsafe\b", line):
+                  if re.search(r"\bunsafe\b|@Unsafe\b", line):
                       ctx = "\n".join(lines[max(0, i - 3):i + 1])
                       if "SAFETY:" not in ctx:
                           missing.append(f"{p}:{i + 1}: {s}")

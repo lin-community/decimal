@@ -117,6 +117,7 @@ def Decimal {
 }
 
 /// Writes non-zero `d` (with precomputed digit count `dLen`) in plain ASCII decimal notation into `dst`.
+// SAFETY: Caller guarantees `dst` has enough writable bytes for sign, digits, decimal point, and leading/trailing zeros.
 @NoGC
 @Unsafe
 fun DecimalFormatKnownPtr(d: Decimal, dLen: I64, dst: *U8) -> I64 {
@@ -184,6 +185,7 @@ fun DecimalFormatKnownPtr(d: Decimal, dLen: I64, dst: *U8) -> I64 {
 }
 
 /// Writes `d` in plain ASCII decimal notation into `dst` (caller guarantees sufficient capacity).
+// SAFETY: Caller guarantees `dst` has capacity >= formatted byte length of `d` and does not alias `d.coeff.limbs`.
 @Unsafe
 fun DecimalFormatPtr(d: Decimal, dst: *U8) -> I64 {
 	let scale = d.scale as I64

@@ -1,6 +1,7 @@
 //! Single-pass pointer-based decimal text parsers (`ParsePtrInto`, `ParsePtrNew`).
 
 /// Single-pass pointer-based decimal parser writing into `var dst` (zero allocs for <= 18 significant digits).
+// SAFETY: Caller guarantees `sp` points to `n >= 0` readable UTF-8/ASCII bytes valid for the duration of this call.
 @Unsafe
 fun ParsePtrInto(sp: *U8, n: I64, limits: DecimalLimits, var dst: Decimal) -> Unit ! DecimalError {
 	if !limits.IsValid() {
@@ -148,6 +149,7 @@ fun ParsePtrInto(sp: *U8, n: I64, limits: DecimalLimits, var dst: Decimal) -> Un
 }
 
 /// Single-pass pointer-based decimal parser returning a new `Decimal`.
+// SAFETY: Caller guarantees `sp` points to `n >= 0` readable UTF-8/ASCII bytes valid for the duration of this call.
 @Unsafe
 fun ParsePtrNew(sp: *U8, n: I64, limits: DecimalLimits) -> Decimal ! DecimalError {
 	if !limits.IsValid() {

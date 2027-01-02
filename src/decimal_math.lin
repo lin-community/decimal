@@ -79,6 +79,7 @@ struct StackDivOut {
 	finalScale: I64
 }
 
+// SAFETY: Internal fixed-stack division kernel; caller guarantees `b0 > 0`, `aLimbs` fits within stack scratch capacity, and out-pointers remain valid.
 @NoGC
 @Unsafe
 fun DivStackSmallCore(

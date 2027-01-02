@@ -63,26 +63,22 @@ fun Example() {
 
 ### 性能基线（Performance Baselines）
 
-使用官方 `Lin 0.22.0-rc.1` 在 Apple Silicon（`aarch64-macos`）实测：
+使用官方 `Lin 0.22.0`（`0.2.6`）在 Apple Silicon（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`）实测：
 
-```bash
-lin bench --opt speed --samples 5 --time 300ms .
-```
+| 基准 | `0.2.6` 中位数 | 分配 / op | 说明 |
+|---|---:|---:|---|
+| `BenchDecimalAddSmall` | **275.3 ns** | 65 B / 2 | 受 GC `List[U32]` 分配制约 |
+| `BenchDecimalAddSmallInto` | **51.4 ns** | **0 B / 0** | 零分配目标缓冲复用 |
+| `BenchDecimalMulSmall` | **284.6 ns** | 65 B / 2 | 受 GC `List[U32]` 分配制约 |
+| `BenchDecimalMulSmallInto` | **38.7 ns** | **0 B / 0** | 零分配目标缓冲复用 |
+| `BenchDecimalParse` | **335.6 ns** | 62 B / 2 | 返回值解析器 |
+| `BenchDecimalParseInto` | **101.1 ns** | **0 B / 0** | 零分配切片解析器 |
+| `BenchDecimalFormatInto` | **61.4 ns** | **0 B / 0** | 零分配格式化器 |
+| `BenchDecimalDiv28Digits` | **524.5 ns** | 65 B / 2 | 16-limb 栈上除法缓冲 |
+| `BenchDecimalDiv28DigitsInto` | **289.1 ns** | **0 B / 0** | 零分配 28 位精度除法 |
+| `BenchBigIntMul1000Digits` | **13.8 us** | 944 B / 2 | base-`10^18` 超级 limb Comba 乘法 |
 
-| 基准 | `0.2.2` 基线 | `0.2.3` 优化后 | 加速比 | 分配（`0.2.3`） | Python C `_decimal` / `int` 参考 |
-|---|---:|---:|---:|---:|---:|
-| `BenchBigIntMul1000Digits` | 27.8 us (923 B / 2) | **9.8 us** | **2.84×** | 939 B / 2 | 4.62 us |
-| `BenchDecimalDiv28Digits` | 1.7 us (465 B / 14) | **452.3 ns** | **3.76×** | **63 B / 2**（分配 -86%） | 97.3 ns |
-| `BenchDecimalDiv28DigitsInto` | 1.7 us *（对比 `DivWith`）* | **255.3 ns** | **6.66×** | **0 B / 0** | 97.3 ns |
-| `BenchDecimalAddSmall` | 279.2 ns (64 B / 2) | **256.8 ns** | **1.09×** | 64 B / 2 | 75.9 ns |
-| `BenchDecimalAddSmallInto` | 279.2 ns *（对比 `Add`）* | **42.3 ns** | **6.60×** | **0 B / 0** | 75.9 ns |
-| `BenchDecimalMulSmall` | 240.8 ns (64 B / 2) | 252.0 ns *（受分配限制）* | ~1.0× | 64 B / 2 | 77.6 ns |
-| `BenchDecimalMulSmallInto` | 240.8 ns *（对比 `Mul`）* | **32.6 ns** | **7.39×** | **0 B / 0** | 77.6 ns |
-| `BenchDecimalParse` | 334.7 ns (72 B / 2) | **291.8 ns** | **1.15×** | 64 B / 2 | 82.2 ns |
-| `BenchDecimalParseInto` | 334.7 ns *（对比 `Parse`）* | **82.3 ns** | **4.07×** | **0 B / 0** | 82.2 ns |
-| `BenchDecimalFormatInto` | — | **52.3 ns** | — | **0 B / 0** | — |
-
-说明（如实记录实测瓶颈）：`0.22.0-rc.1` 下新建一个 GC `List[U32]`（头 + 底层数组 = 2 次分配）约耗时 185–200 ns，因此返回值版本 `Add`/`Mul`/`Parse` 受分配限制，而实际算术/解析内核仅 30–80 ns（可通过零分配 `*Into` / `FormatInto` API 直接释放，`AddInto`/`MulInto` 快于 CPython C `_decimal`，`ParseInto` 持平）。`DivWith` 改为 16-limb 栈上计算（分配 14 -> 2），`LimbMulInto` 采用栈预打包 base-`10^18` 超级 limb 与拆分 `(accLo, accHi)` 64 位累加器。
+说明：返回值版本 `Add`/`Mul`/`Parse` 受 GC `List[U32]` 分配制约（2 次分配），实际算术/解析内核在零分配 `*Into` / `FormatInto` API 下为 `38–101 ns`。`DivWith` 使用 16-limb 栈缓冲（2 次分配），`LimbMulInto` 采用栈预打包 base-`10^18` 超级 limb 与拆分 `(accLo, accHi)` 64 位累加器。
 
 ### 验证覆盖与压测
 
@@ -108,10 +104,12 @@ lin bench --opt speed --samples 5 --time 300ms .
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

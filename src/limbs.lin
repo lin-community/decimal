@@ -37,6 +37,7 @@ const DIGITS_200: Slice[U8] = b"000102030405060708091011121314151617181920212223
 pub const MAX_U64: U64 = 0xFFFFFFFFFFFFFFFF as U64
 
 /// Formats a `U32` limb (`0 <= val < 10^9`) as exactly 9 zero-padded ASCII digits at `dst[0..9]`.
+// SAFETY: Caller guarantees `dst` has at least 9 writable bytes and `val < LIMB_BASE_U32`.
 @NoGC
 @Unsafe
 fun FormatLimb9Ptr(val: U32, dst: *U8) {
@@ -65,6 +66,7 @@ fun FormatLimb9Ptr(val: U32, dst: *U8) {
 }
 
 /// Formats `val: U64` in base-10 into `dst[0..20]` without leading zeros and returns bytes written (`1..20`).
+// SAFETY: Caller guarantees `dst` has at least 20 writable bytes.
 @NoGC
 @Unsafe
 fun FormatU64Ptr(val: U64, dst: *U8) -> I64 {
@@ -421,6 +423,7 @@ pub fun LimbDigitCount(a: List[U32]) -> I64 {
 }
 
 /// Returns the decimal digit count of `len` normalized limbs at `p`.
+// SAFETY: Caller guarantees `p` points to at least `len` initialized `U32` limbs when `len > 0`.
 @NoGC
 @Unsafe
 fun LimbDigitCountPtr(p: *U32, len: I64) -> I64 {
@@ -432,6 +435,7 @@ fun LimbDigitCountPtr(p: *U32, len: I64) -> I64 {
 
 /// Divides `len` limbs at `src` by `0 < d < 10^9`, writing quotient into `dst` (may alias `src`).
 /// Returns the `U32` remainder.
+// SAFETY: Caller guarantees `src` and `dst` each cover `len` valid `U32` limbs and `d > 0`.
 @NoGC
 @Unsafe
 fun LimbDivSmallPtr(src: *U32, len: I64, d: U32, dst: *U32) -> U32 {
@@ -449,6 +453,7 @@ fun LimbDivSmallPtr(src: *U32, len: I64, d: U32, dst: *U32) -> U32 {
 }
 
 /// Adds `1` in place to `len` normalized limbs at `p`, returning the new normalized length.
+// SAFETY: Caller guarantees `p` has capacity for `len + 1` `U32` limbs in case carry extends the top limb.
 @NoGC
 @Unsafe
 fun LimbAddOnePtr(p: *U32, len: I64) -> I64 {
@@ -467,6 +472,7 @@ fun LimbAddOnePtr(p: *U32, len: I64) -> I64 {
 }
 
 /// Trims trailing high-order zero limbs from `p[0..len]` and returns the new length.
+// SAFETY: Caller guarantees `p` points to `len` initialized `U32` limbs.
 @NoGC
 @Unsafe
 fun LimbTrimLenPtr(p: *U32, len: I64) -> I64 {

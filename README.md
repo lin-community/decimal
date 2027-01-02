@@ -67,26 +67,22 @@ fun Example() {
 
 ### Performance Baselines
 
-Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0-rc.1`:
+Measured on Apple Silicon (`aarch64-macos`) with official `Lin 0.22.0` (`0.2.6`, `lin bench --opt speed --time 100ms --samples 3 .`):
 
-```bash
-lin bench --opt speed --samples 5 --time 300ms .
-```
+| Benchmark | `0.2.6` Median | Allocs / op | Notes |
+|---|---:|---:|---|
+| `BenchDecimalAddSmall` | **275.3 ns** | 65 B / 2 | GC `List[U32]` allocation-bound |
+| `BenchDecimalAddSmallInto` | **51.4 ns** | **0 B / 0** | Zero-alloc destination reuse |
+| `BenchDecimalMulSmall` | **284.6 ns** | 65 B / 2 | GC `List[U32]` allocation-bound |
+| `BenchDecimalMulSmallInto` | **38.7 ns** | **0 B / 0** | Zero-alloc destination reuse |
+| `BenchDecimalParse` | **335.6 ns** | 62 B / 2 | Value-returning parser |
+| `BenchDecimalParseInto` | **101.1 ns** | **0 B / 0** | Zero-alloc slice parser |
+| `BenchDecimalFormatInto` | **61.4 ns** | **0 B / 0** | Zero-alloc decimal formatter |
+| `BenchDecimalDiv28Digits` | **524.5 ns** | 65 B / 2 | 16-limb stack division buffer |
+| `BenchDecimalDiv28DigitsInto` | **289.1 ns** | **0 B / 0** | Zero-alloc 28-digit division |
+| `BenchBigIntMul1000Digits` | **13.8 us** | 944 B / 2 | Base-`10^18` super-limb Comba multiply |
 
-| Benchmark | `0.2.2` Baseline | `0.2.3` Optimized | Speedup | Allocs (`0.2.3`) | Python C `_decimal` / `int` ref |
-|---|---:|---:|---:|---:|---:|
-| `BenchBigIntMul1000Digits` | 27.8 us (923 B / 2) | **9.8 us** | **2.84×** | 939 B / 2 | 4.62 us |
-| `BenchDecimalDiv28Digits` | 1.7 us (465 B / 14) | **452.3 ns** | **3.76×** | **63 B / 2** (-86% allocs) | 97.3 ns |
-| `BenchDecimalDiv28DigitsInto` | 1.7 us *(vs `DivWith`)* | **255.3 ns** | **6.66×** | **0 B / 0** | 97.3 ns |
-| `BenchDecimalAddSmall` | 279.2 ns (64 B / 2) | **256.8 ns** | **1.09×** | 64 B / 2 | 75.9 ns |
-| `BenchDecimalAddSmallInto` | 279.2 ns *(vs `Add`)* | **42.3 ns** | **6.60×** | **0 B / 0** | 75.9 ns |
-| `BenchDecimalMulSmall` | 240.8 ns (64 B / 2) | 252.0 ns *(alloc-bound)* | ~1.0× | 64 B / 2 | 77.6 ns |
-| `BenchDecimalMulSmallInto` | 240.8 ns *(vs `Mul`)* | **32.6 ns** | **7.39×** | **0 B / 0** | 77.6 ns |
-| `BenchDecimalParse` | 334.7 ns (72 B / 2) | **291.8 ns** | **1.15×** | 64 B / 2 | 82.2 ns |
-| `BenchDecimalParseInto` | 334.7 ns *(vs `Parse`)* | **82.3 ns** | **4.07×** | **0 B / 0** | 82.2 ns |
-| `BenchDecimalFormatInto` | — | **52.3 ns** | — | **0 B / 0** | — |
-
-Notes (honest bottleneck analysis): on `0.22.0-rc.1`, allocating a fresh GC-backed `List[U32]` (list header + backing array = 2 allocs) costs ~185–200 ns, so value-returning `Add`/`Mul`/`Parse` are allocation-bound while the arithmetic/parsing itself is 30–80 ns (exposed directly by the zero-alloc `*Into` / `FormatInto` APIs, which beat CPython's C `_decimal` on `AddInto` and `MulInto` and match it on `ParseInto`). `DivWith` now runs on a 16-limb stack buffer (14 -> 2 allocs), and `LimbMulInto` pre-packs base-`10^18` super-limbs with split `(accLo, accHi)` 64-bit accumulators.
+Notes: allocating a fresh GC-backed `List[U32]` (list header + backing array = 2 allocs) dominates value-returning `Add`/`Mul`/`Parse`, while the arithmetic/parsing kernels themselves run in `38–101 ns` via the zero-alloc `*Into` / `FormatInto` APIs. `DivWith` runs on a 16-limb stack buffer (`2 allocs`), and `LimbMulInto` pre-packs base-`10^18` super-limbs with split `(accLo, accHi)` 64-bit accumulators.
 
 ### Validation Coverage
 
@@ -111,10 +107,12 @@ Notes (honest bottleneck analysis): on `0.22.0-rc.1`, allocating a fresh GC-back
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License
@@ -132,7 +130,7 @@ lin bench . --samples 5 --time 200ms
 - **金融级 `Decimal`**：`coeff * 10^-scale`，保留尾随零（`1.2300` 在 `Normalize()` 前保持 `1.2300`），普通十进制输出，支持符号/小数点/科学计数法解析，并显式提供 `DecimalContext` 精度与舍入模式。
 - **7 种 IEEE/金融舍入模式**：`HalfEven`（银行家舍入，默认）、`HalfUp`、`HalfDown`、`Up`、`Down`、`Ceiling`、`Floor`。
 - **预算上限与安全**：`DecimalLimits.Default()`（`maxDigits = 10000`、`maxScale = 10000`、`maxExponent = 100000`、`maxPowExp = 10000`）与 `DecimalContext.Default()`（`precision = 28`、`HalfEven`）。`Parse("1e999999999")`、超大尾数、`Pow(2, 1000000)` 与除零均在无界分配前以结构化 `DecimalError` 拦截。
-- **纯 Lin、零依赖、零 unsafe**：仅使用 `core.*` / `std.*`（`std.strings` / `std.testing` 辅助），无 FFI、无第三方库、无 `unsafe` 块、无全局可变缓存，支持全目标（含 wasm32 / JS，不依赖 OS 或网络）。
+- **纯 Lin、零依赖**：仅使用 `core.*` / `std.*`；无 FFI、无第三方库、无全局可变缓存，热路径隔离使用的 `fixed`/`unsafe` 块均附显式 `// SAFETY:` 注释并通过 `--ubsan` 校验；支持全目标（含 `wasm32-wasi` / `js-none`）。
 
 ### 快速示例
 
@@ -182,21 +180,20 @@ fun Example() {
 
 ### 性能基线（Performance Baselines）
 
-使用隔离官方 `Lin 0.20.2` 工具链在 `aarch64-macos` 实测：
+使用官方 `Lin 0.22.0`（`0.2.6`）在 Apple Silicon（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`）实测：
 
-```bash
-lin bench . --samples 5 --time 200ms
-```
-
-| 基准 | 中位数 | ± | B/op | allocs/op |
-|---|---:|---:|---:|---:|
-| `BenchDecimalAddSmall` | 1.0 µs | 5.1% | 64 B | 2 |
-| `BenchDecimalMulSmall` | 1.1 µs | 6.3% | 64 B | 2 |
-| `BenchDecimalParse` | 1.4 µs | 1.1% | 72 B | 2 |
-| `BenchDecimalDiv28Digits` | 7.2 µs | 4.1% | 467 B | 14 |
-| `BenchBigIntMul1000Digits` | 161.3 µs | 3.4% | 935 B | 2 |
-
-说明（真实瓶颈，不做压测特判）：在 `0.20.2` 上单次 GC `List` 分配约 `0.45–0.9 µs`，故 1~2 limb 快路径（2 次分配：列表头 + 底层缓冲）受分配制约约 1.1 µs，纯算术部分低于 1 µs；`DivWith` 对 `10^drop <= 10^9` 使用标量除数路径，将分配从 26 降至 14 次/op；`BenchBigIntMul1000Digits` 使用 `@NoGC` schoolbook 乘法内核，仅 2 次分配（输入预解析，结果经 `b.Keep` 消费）。所有基准均在 8（或 4）组确定性样本间轮转。
+| 基准 | `0.2.6` 中位数 | 分配 / op | 说明 |
+|---|---:|---:|---|
+| `BenchDecimalAddSmall` | **275.3 ns** | 65 B / 2 | 受 GC `List[U32]` 分配制约 |
+| `BenchDecimalAddSmallInto` | **51.4 ns** | **0 B / 0** | 零分配目标缓冲复用 |
+| `BenchDecimalMulSmall` | **284.6 ns** | 65 B / 2 | 受 GC `List[U32]` 分配制约 |
+| `BenchDecimalMulSmallInto` | **38.7 ns** | **0 B / 0** | 零分配目标缓冲复用 |
+| `BenchDecimalParse` | **335.6 ns** | 62 B / 2 | 返回值解析器 |
+| `BenchDecimalParseInto` | **101.1 ns** | **0 B / 0** | 零分配切片解析器 |
+| `BenchDecimalFormatInto` | **61.4 ns** | **0 B / 0** | 零分配格式化器 |
+| `BenchDecimalDiv28Digits` | **524.5 ns** | 65 B / 2 | 16-limb 栈上除法缓冲 |
+| `BenchDecimalDiv28DigitsInto` | **289.1 ns** | **0 B / 0** | 零分配 28 位精度除法 |
+| `BenchBigIntMul1000Digits` | **13.8 us** | 944 B / 2 | base-`10^18` 超级 limb Comba 乘法 |
 
 ### 验证覆盖（Validation Coverage）
 
@@ -214,17 +211,19 @@ lin bench . --samples 5 --time 200ms
 - 解析仅接受 ASCII 数字、可选前导符号、最多一个小数点与可选 `e`/`E` 指数；空白、下划线、逗号、进制前缀与非 ASCII 数字均拒收。
 - `Round` / `Quantize` / `ToFixed` 默认使用 `HalfEven`，需显式舍入模式时使用 `*With` 变体；目标 scale 超出 `[-maxScale, maxScale]` 返回 `.InvalidScale`。
 - `ToI64Checked` 将任何非零小数部分视为 `.Overflow`（绝不静默截断）。
-- `Decimal` 以 `List[U32]` limb 存储 `BigInt` 系数，小运算每次分配一个 GC 支撑的 limb 列表；未使用全局可变缓冲或 `unsafe` 优化。
+- `Decimal` 以 `List[U32]` limb 存储 `BigInt` 系数，返回值 API 会分配新 limb 列表；热循环可使用 `AddInto`、`SubInto`、`MulInto`、`DivInto`、`ParseSliceInto`、`FormatInto` 与 `AppendTo` 复用目标缓冲实现 `0 B / 0 allocs`。
 
 ### 本地开发检查
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache .
+lin test --no-cache --opt speed .
 lin test --no-cache --race .
-lin bench . --samples 5 --time 200ms
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## License

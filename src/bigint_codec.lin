@@ -272,6 +272,7 @@ fun BigIntSetU128Sign(var dst: BigInt, mag: U128, sign: I64) {
 }
 
 /// Overwrites `dst` in place from `len` normalized limbs at `p`.
+// SAFETY: Caller guarantees `p` points to at least `len` initialized `U32` limbs valid for the duration of this call.
 @Unsafe
 fun BigIntSetLimbsPtr(var dst: BigInt, p: *U32, len: I64, sign: I64) {
 	dst.limbs.Clear()
