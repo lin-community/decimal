@@ -1,0 +1,287 @@
+//! Single-pass pointer-based decimal text parsers (`ParsePtrInto`, `ParsePtrNew`).
+
+/// Single-pass pointer-based decimal parser writing into `var dst` (zero allocs for <= 18 significant digits).
+@Unsafe
+fun ParsePtrInto(sp: *U8, n: I64, limits: DecimalLimits, var dst: Decimal) -> Unit ! DecimalError {
+	if !limits.IsValid() {
+		return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
+	}
+	if n == 0 {
+		return .Err(DecimalError.InvalidSyntax("decimal: empty input"))
+	}
+	var pos: I64 = 0
+	var neg = false
+	let first = *(sp + 0)
+	if first == b'-' {
+		neg = true
+		pos = 1
+	} else if first == b'+' {
+		pos = 1
+	}
+	if pos >= n {
+		return .Err(DecimalError.InvalidSyntax("decimal: missing digits"))
+	}
+
+	var mantEnd = pos
+	var dotPos: I64 = -1
+	var fnz: I64 = -1
+	var sigDigits: I64 = 0
+	var mag: U64 = 0u64
+	for mantEnd < n {
+		let b = *(sp + mantEnd)
+		if b >= b'0' && b <= b'9' {
+			if fnz < 0 {
+				if b != b'0' {
+					fnz = mantEnd
+					sigDigits = 1
+					mag = (b - b'0') as U64
+				}
+			} else {
+				sigDigits += 1
+				if sigDigits <= 18 {
+					mag = mag * 10u64 + (b - b'0') as U64
+				}
+			}
+		} else if b == b'.' {
+			if dotPos >= 0 {
+				return .Err(DecimalError.InvalidSyntax("decimal: multiple decimal points"))
+			}
+			dotPos = mantEnd
+		} else if b == b'e' || b == b'E' {
+			break
+		} else {
+			return .Err(DecimalError.InvalidSyntax("decimal: invalid character in mantissa"))
+		}
+		mantEnd += 1
+	}
+	let mantLen = mantEnd - pos
+	let digitCount = if dotPos >= 0 { mantLen - 1 } else { mantLen }
+	if digitCount <= 0 {
+		return .Err(DecimalError.InvalidSyntax("decimal: missing mantissa digits"))
+	}
+
+	var expVal: I64 = 0
+	var expNeg = false
+	if mantEnd < n {
+		var ep = mantEnd + 1
+		if ep >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+		}
+		let eb = *(sp + ep)
+		if eb == b'+' {
+			ep += 1
+		} else if eb == b'-' {
+			expNeg = true
+			ep += 1
+		}
+		if ep >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+		}
+		let expLimit = limits.maxExponent
+		for ep < n {
+			let b = *(sp + ep)
+			if b < b'0' || b > b'9' {
+				return .Err(DecimalError.InvalidSyntax("decimal: invalid exponent digit"))
+			}
+			let d = (b - b'0') as I64
+			if expVal > (expLimit - d) / 10 {
+				return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+			}
+			expVal = expVal * 10 + d
+			ep += 1
+		}
+	}
+	if expVal > limits.maxExponent {
+		return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+	}
+	let fracDigits = if dotPos >= 0 { mantEnd - dotPos - 1 } else { 0 }
+	if fracDigits - limits.maxExponent > limits.maxScale {
+		return .Err(DecimalError.LimitExceeded("decimal: fractional digits exceed scale budget"))
+	}
+	if sigDigits > limits.maxDigits {
+		return .Err(DecimalError.LimitExceeded("decimal: mantissa exceeds maxDigits"))
+	}
+	let signedExp = if expNeg { -expVal } else { expVal }
+	let scale64 = fracDigits - signedExp
+	if !CheckScale(scale64, limits) {
+		return .Err(DecimalError.LimitExceeded("decimal: scale exceeds maxScale"))
+	}
+	if scale64 > 2147483647 || scale64 < -2147483648 {
+		return .Err(DecimalError.LimitExceeded("decimal: scale overflows I32"))
+	}
+
+	if fnz < 0 {
+		dst.coeff.sign = 0 as I8
+		dst.coeff.limbs.Clear()
+		dst.scale = scale64 as I32
+		return .Ok(.())
+	}
+	let signI64: I64 = if neg { -1 } else { 1 }
+	if sigDigits <= 18 {
+		BigIntSetU64Sign(var dst.coeff, mag, signI64)
+		dst.scale = scale64 as I32
+		return .Ok(.())
+	}
+
+	dst.coeff.limbs.Clear()
+	dst.coeff.sign = if neg { -1 as I8 } else { 1 as I8 }
+	var chunk: U64 = 0u64
+	var chunkDigits: I64 = 0
+	var i = mantEnd - 1
+	for i >= fnz {
+		if i != dotPos {
+			chunk = chunk + (*(sp + i) - b'0') as U64 * POW10_U64[chunkDigits]
+			chunkDigits += 1
+			if chunkDigits == LIMB_DIGITS {
+				dst.coeff.limbs.Push(chunk as U32)
+				chunk = 0u64
+				chunkDigits = 0
+			}
+		}
+		i -= 1
+	}
+	if chunkDigits > 0 {
+		dst.coeff.limbs.Push(chunk as U32)
+	}
+	dst.scale = scale64 as I32
+	.Ok(.())
+}
+
+/// Single-pass pointer-based decimal parser returning a new `Decimal`.
+@Unsafe
+fun ParsePtrNew(sp: *U8, n: I64, limits: DecimalLimits) -> Decimal ! DecimalError {
+	if !limits.IsValid() {
+		return .Err(DecimalError.LimitExceeded("decimal: invalid limits"))
+	}
+	if n == 0 {
+		return .Err(DecimalError.InvalidSyntax("decimal: empty input"))
+	}
+	var pos: I64 = 0
+	var neg = false
+	let first = *(sp + 0)
+	if first == b'-' {
+		neg = true
+		pos = 1
+	} else if first == b'+' {
+		pos = 1
+	}
+	if pos >= n {
+		return .Err(DecimalError.InvalidSyntax("decimal: missing digits"))
+	}
+
+	var mantEnd = pos
+	var dotPos: I64 = -1
+	var fnz: I64 = -1
+	var sigDigits: I64 = 0
+	var mag: U64 = 0u64
+	for mantEnd < n {
+		let b = *(sp + mantEnd)
+		if b >= b'0' && b <= b'9' {
+			if fnz < 0 {
+				if b != b'0' {
+					fnz = mantEnd
+					sigDigits = 1
+					mag = (b - b'0') as U64
+				}
+			} else {
+				sigDigits += 1
+				if sigDigits <= 18 {
+					mag = mag * 10u64 + (b - b'0') as U64
+				}
+			}
+		} else if b == b'.' {
+			if dotPos >= 0 {
+				return .Err(DecimalError.InvalidSyntax("decimal: multiple decimal points"))
+			}
+			dotPos = mantEnd
+		} else if b == b'e' || b == b'E' {
+			break
+		} else {
+			return .Err(DecimalError.InvalidSyntax("decimal: invalid character in mantissa"))
+		}
+		mantEnd += 1
+	}
+	let mantLen = mantEnd - pos
+	let digitCount = if dotPos >= 0 { mantLen - 1 } else { mantLen }
+	if digitCount <= 0 {
+		return .Err(DecimalError.InvalidSyntax("decimal: missing mantissa digits"))
+	}
+
+	var expVal: I64 = 0
+	var expNeg = false
+	if mantEnd < n {
+		var ep = mantEnd + 1
+		if ep >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+		}
+		let eb = *(sp + ep)
+		if eb == b'+' {
+			ep += 1
+		} else if eb == b'-' {
+			expNeg = true
+			ep += 1
+		}
+		if ep >= n {
+			return .Err(DecimalError.InvalidSyntax("decimal: missing exponent digits"))
+		}
+		let expLimit = limits.maxExponent
+		for ep < n {
+			let b = *(sp + ep)
+			if b < b'0' || b > b'9' {
+				return .Err(DecimalError.InvalidSyntax("decimal: invalid exponent digit"))
+			}
+			let d = (b - b'0') as I64
+			if expVal > (expLimit - d) / 10 {
+				return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+			}
+			expVal = expVal * 10 + d
+			ep += 1
+		}
+	}
+	if expVal > limits.maxExponent {
+		return .Err(DecimalError.LimitExceeded("decimal: exponent exceeds maxExponent"))
+	}
+	let fracDigits = if dotPos >= 0 { mantEnd - dotPos - 1 } else { 0 }
+	if fracDigits - limits.maxExponent > limits.maxScale {
+		return .Err(DecimalError.LimitExceeded("decimal: fractional digits exceed scale budget"))
+	}
+	if sigDigits > limits.maxDigits {
+		return .Err(DecimalError.LimitExceeded("decimal: mantissa exceeds maxDigits"))
+	}
+	let signedExp = if expNeg { -expVal } else { expVal }
+	let scale64 = fracDigits - signedExp
+	if !CheckScale(scale64, limits) {
+		return .Err(DecimalError.LimitExceeded("decimal: scale exceeds maxScale"))
+	}
+	if scale64 > 2147483647 || scale64 < -2147483648 {
+		return .Err(DecimalError.LimitExceeded("decimal: scale overflows I32"))
+	}
+	if fnz < 0 {
+		return .Ok(Decimal{ coeff: BigInt.Zero(); scale: scale64 as I32 })
+	}
+	let signI64: I64 = if neg { -1 } else { 1 }
+	if sigDigits <= 18 {
+		return .Ok(Decimal{ coeff: BigInt.FromMagSign(mag, signI64); scale: scale64 as I32 })
+	}
+	let limbs = List[U32].WithCapacity((sigDigits + LIMB_DIGITS - 1) / LIMB_DIGITS)
+	var chunk: U64 = 0u64
+	var chunkDigits: I64 = 0
+	var i = mantEnd - 1
+	for i >= fnz {
+		if i != dotPos {
+			chunk = chunk + (*(sp + i) - b'0') as U64 * POW10_U64[chunkDigits]
+			chunkDigits += 1
+			if chunkDigits == LIMB_DIGITS {
+				limbs.Push(chunk as U32)
+				chunk = 0u64
+				chunkDigits = 0
+			}
+		}
+		i -= 1
+	}
+	if chunkDigits > 0 {
+		limbs.Push(chunk as U32)
+	}
+	let signI8: I8 = if neg { -1 as I8 } else { 1 as I8 }
+	.Ok(Decimal{ coeff: BigInt{ sign: signI8; limbs: limbs }; scale: scale64 as I32 })
+}

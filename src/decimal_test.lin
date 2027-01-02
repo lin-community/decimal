@@ -79,27 +79,6 @@ fun RaceWorker(seed: U64, iters: I64) -> Bool {
 	ok
 }
 
-@When(BuildTarget.HAS_THREADS)
-@Test
-fun TestConcurrentDecimalOpsRace(t: ^testing.Test) {
-	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-061 (run the 8-coroutine race test before
-	// allocation-heavy sequential tests so reused heap addresses do not trip stale race shadow).
-	let tasks: List[Task[Bool]] = []
-	var w: I64 = 0
-	for w < 8 {
-		let seed = 0xC0FFEE as U64 + w as U64
-		tasks.Push(spawn RaceWorker(seed, 250))
-		w += 1
-	}
-	var allOk = true
-	for task in tasks {
-		if !task.Join() {
-			allOk = false
-		}
-	}
-	t.Assert(allOk, "8 concurrent workers completed without parse/arithmetic errors")
-}
-
 @Test
 fun TestFinancialVectors(t: ^testing.Test) {
 	let a = ParseDec(t, "0.1")
@@ -864,4 +843,23 @@ fun TestDiffU128LimbDivVsU64Ref(t: ^testing.Test) {
 		AssertLimbsEqual(t, got.r, want.r, "rand u128 div r case " + i.ToString())
 		i += 1
 	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestConcurrentDecimalOpsRace(t: ^testing.Test) {
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let seed = 0xC0FFEE as U64 + w as U64
+		tasks.Push(spawn RaceWorker(seed, 250))
+		w += 1
+	}
+	var allOk = true
+	for task in tasks {
+		if !task.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "8 concurrent workers completed without parse/arithmetic errors")
 }

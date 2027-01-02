@@ -1,0 +1,252 @@
+//! Plain decimal text formatting (`AppendTo`, `FormatInto`, `ToString`).
+
+def Decimal {
+	/// Appends this decimal in plain (non-scientific) notation directly into `sb`.
+	pub fun AppendTo(self, sb: StringBuilder) {
+		let scale = self.scale as I64
+		if self.coeff.sign == 0 as I8 {
+			if scale > 0 {
+				sb.Append("0.")
+				AppendZeros(sb, scale)
+			} else {
+				sb.AppendByte(b'0')
+			}
+			return
+		}
+		let limbs = self.coeff.limbs
+		let dLen = LimbDigitCount(limbs)
+		let signLen: I64 = if self.coeff.sign < 0 as I8 { 1 } else { 0 }
+		let totalLen = if scale == 0 {
+			signLen + dLen
+		} else if scale < 0 {
+			signLen + dLen - scale
+		} else if dLen > scale {
+			signLen + dLen + 1
+		} else {
+			signLen + 2 + scale
+		}
+		if totalLen <= 128 {
+			let buf: Array[U8, 128] = Array.Zero()
+			// SAFETY: `totalLen <= 128` fits within stack `buf[0..128]`.
+			let written = unsafe DecimalFormatPtr(self, buf.AsPtr())
+			sb.AppendSlice(buf.AsSlice()[0..written])
+			return
+		}
+		if self.coeff.sign < 0 as I8 {
+			sb.AppendByte(b'-')
+		}
+		let digits = self.coeff.Abs().ToString()
+		if scale == 0 {
+			sb.Append(digits)
+		} else if scale < 0 {
+			sb.Append(digits)
+			AppendZeros(sb, -scale)
+		} else if dLen > scale {
+			let cut = dLen - scale
+			fixed (digits) {
+				// SAFETY: `digits` is pinned by `fixed`; `0 <= cut <= dLen == digits.Len()`.
+				unsafe {
+					let dp = digits.AsPtr()
+					var i: I64 = 0
+					for i < cut {
+						sb.AppendByte(*(dp + i))
+						i += 1
+					}
+					sb.AppendByte(b'.')
+					for i < dLen {
+						sb.AppendByte(*(dp + i))
+						i += 1
+					}
+				}
+			}
+		} else {
+			sb.Append("0.")
+			AppendZeros(sb, scale - dLen)
+			sb.Append(digits)
+		}
+	}
+
+	/// Formats this decimal in plain notation directly into caller-provided `out` slice (zero heap allocs).
+	/// Returns the number of ASCII bytes written, or `.Overflow` if `out` is too small.
+	pub fun FormatInto(self, out: Slice[U8]) -> I64 ! DecimalError {
+		let scale = self.scale as I64
+		if self.coeff.sign == 0 as I8 {
+			let need = if scale > 0 { 2 + scale } else { 1 }
+			if out.Len() < need {
+				return .Err(DecimalError.Overflow("decimal: output buffer too small"))
+			}
+			fixed (out) {
+				// SAFETY: `out` is pinned by `fixed` and `out.Len() >= need`.
+				unsafe {
+					let dst = out.AsPtr()
+					if scale > 0 {
+						*(dst + 0) = b'0'
+						*(dst + 1) = b'.'
+						var z: I64 = 0
+						for z < scale {
+							*(dst + 2 + z) = b'0'
+							z += 1
+						}
+					} else {
+						*(dst + 0) = b'0'
+					}
+				}
+			}
+			return .Ok(need)
+		}
+		let dLen = LimbDigitCount(self.coeff.limbs)
+		let signLen: I64 = if self.coeff.sign < 0 as I8 { 1 } else { 0 }
+		let need = if scale == 0 {
+			signLen + dLen
+		} else if scale < 0 {
+			signLen + dLen - scale
+		} else if dLen > scale {
+			signLen + dLen + 1
+		} else {
+			signLen + 2 + scale
+		}
+		if out.Len() < need {
+			return .Err(DecimalError.Overflow("decimal: output buffer too small"))
+		}
+		fixed (out) {
+			// SAFETY: `out` is pinned by `fixed` and `out.Len() >= need`, so `DecimalFormatKnownPtr` writes `[0, need)`.
+			let written = unsafe DecimalFormatKnownPtr(self, dLen, out.AsPtr())
+			return .Ok(written)
+		}
+	}
+}
+
+/// Writes non-zero `d` (with precomputed digit count `dLen`) in plain ASCII decimal notation into `dst`.
+@NoGC
+@Unsafe
+fun DecimalFormatKnownPtr(d: Decimal, dLen: I64, dst: *U8) -> I64 {
+	let scale = d.scale as I64
+	let limbs = d.coeff.limbs
+	let len = limbs.Len()
+	var pos: I64 = 0
+	if d.coeff.sign < 0 as I8 {
+		*(dst + pos) = b'-'
+		pos += 1
+	}
+	if scale <= 0 {
+		pos += FormatU64Ptr(limbs[len - 1] as U64, dst + pos)
+		var i = len - 2
+		for i >= 0 {
+			FormatLimb9Ptr(limbs[i], dst + pos)
+			pos += 9
+			i -= 1
+		}
+		var z: I64 = 0
+		let zeros = -scale
+		for z < zeros {
+			*(dst + pos) = b'0'
+			pos += 1
+			z += 1
+		}
+		return pos
+	}
+	if dLen <= scale {
+		*(dst + pos) = b'0'
+		*(dst + pos + 1) = b'.'
+		pos += 2
+		let leadZeros = scale - dLen
+		var z: I64 = 0
+		for z < leadZeros {
+			*(dst + pos) = b'0'
+			pos += 1
+			z += 1
+		}
+		pos += FormatU64Ptr(limbs[len - 1] as U64, dst + pos)
+		var i = len - 2
+		for i >= 0 {
+			FormatLimb9Ptr(limbs[i], dst + pos)
+			pos += 9
+			i -= 1
+		}
+		return pos
+	}
+	let digitStart = pos
+	let cut = dLen - scale
+	pos += FormatU64Ptr(limbs[len - 1] as U64, dst + pos)
+	var i = len - 2
+	for i >= 0 {
+		FormatLimb9Ptr(limbs[i], dst + pos)
+		pos += 9
+		i -= 1
+	}
+	var j = dLen - 1
+	for j >= cut {
+		*(dst + digitStart + j + 1) = *(dst + digitStart + j)
+		j -= 1
+	}
+	*(dst + digitStart + cut) = b'.'
+	digitStart + dLen + 1
+}
+
+/// Writes `d` in plain ASCII decimal notation into `dst` (caller guarantees sufficient capacity).
+@Unsafe
+fun DecimalFormatPtr(d: Decimal, dst: *U8) -> I64 {
+	let scale = d.scale as I64
+	if d.coeff.sign == 0 as I8 {
+		if scale > 0 {
+			*(dst + 0) = b'0'
+			*(dst + 1) = b'.'
+			var z: I64 = 0
+			for z < scale {
+				*(dst + 2 + z) = b'0'
+				z += 1
+			}
+			return 2 + scale
+		}
+		*(dst + 0) = b'0'
+		return 1
+	}
+	DecimalFormatKnownPtr(d, LimbDigitCount(d.coeff.limbs), dst)
+}
+
+fun AppendZeros(sb: StringBuilder, count: I64) {
+	var i: I64 = 0
+	for i < count {
+		sb.AppendByte(b'0' as U8)
+		i += 1
+	}
+}
+
+def Decimal: ToString {
+	/// Formats this decimal in plain (non-scientific) notation preserving its scale.
+	pub fun ToString(self) -> String {
+		let scale = self.scale as I64
+		if self.coeff.sign == 0 as I8 {
+			if scale <= 0 {
+				return "0"
+			}
+			if scale <= 126 {
+				let buf: Array[U8, 128] = Array.Zero()
+				// SAFETY: `2 + scale <= 128` fits within stack `buf[0..128]`.
+				let n = unsafe DecimalFormatPtr(self, buf.AsPtr())
+				return String.FromBytes(buf.AsSlice()[0..n])
+			}
+		} else {
+			let dLen = LimbDigitCount(self.coeff.limbs)
+			let signLen: I64 = if self.coeff.sign < 0 as I8 { 1 } else { 0 }
+			let totalLen = if scale == 0 {
+				signLen + dLen
+			} else if scale < 0 {
+				signLen + dLen - scale
+			} else if dLen > scale {
+				signLen + dLen + 1
+			} else {
+				signLen + 2 + scale
+			}
+			if totalLen <= 128 {
+				let buf: Array[U8, 128] = Array.Zero()
+				// SAFETY: `totalLen <= 128` fits within stack `buf[0..128]`.
+				let n = unsafe DecimalFormatPtr(self, buf.AsPtr())
+				return String.FromBytes(buf.AsSlice()[0..n])
+			}
+		}
+		let sb = StringBuilder.New()
+		self.AppendTo(sb)
+		sb.Build()
+	}
+}
